@@ -16,7 +16,7 @@ INSTALL_BIN_DIR ?= $(HOME)/.local/bin
 INSTALL_APPLICATIONS_DIR ?= $(HOME)/Applications
 
 .DEFAULT_GOAL := help
-.PHONY: help build app install run test test-skill check review-config proto-app version
+.PHONY: help build app install run test test-skill check local-check verify-local-check test-local-check review-config proto-app version
 
 version:
 	@echo "$(or $(VERSION),0.0.0-dev)"
@@ -29,6 +29,8 @@ help:
 		'make test          Run the CLI smoke checks' \
 		'make test-skill    Validate the shared agent skill contract' \
 		'make check         Check the CLI and signed app bundle' \
+		'make local-check   Run make check on this Mac and record the pass for CI' \
+		'make verify-local-check  Check that HEAD carries a passing local record' \
 		'make review-config Print the resolved RevMux configuration' \
 		'make version       Print the version a build would get from git'
 
@@ -98,8 +100,18 @@ test: app test-skill
 test-skill:
 	scripts/skill-contract-test.sh
 
-check: app test
+check: app test test-local-check
 	codesign --verify --strict --verbose=2 "$(APP_BUNDLE)"
+
+# The checks run here, on a Mac; CI only verifies the record (see README).
+local-check:
+	scripts/local-check.sh
+
+verify-local-check:
+	scripts/verify-local-check.sh HEAD
+
+test-local-check:
+	scripts/local-check-test.sh
 
 review-config:
 	@$(REVMUX) config

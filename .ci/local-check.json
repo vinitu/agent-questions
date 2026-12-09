@@ -1,0 +1,13 @@
+{
+  "schema": 1,
+  "result": "pass",
+  "command": "make check",
+  "source_digest": "sha256:5fee2715cdaffd9020c85458898ced12dcd71a1345145122302e859e2aa49228",
+  "tested_commit": "72143fc8b5f2c77b35fb68be668fa146f3a19048",
+  "checked_at": "2026-12-09T16:26:19Z",
+  "duration_seconds": 190,
+  "macos": "27.2.1",
+  "arch": "arm64",
+  "swift": "6.4.2",
+  "log_sha256": "ce64032b8642ae656776e6248e01a31752041a97ec05536ed6b58003e551c83d"
+}
