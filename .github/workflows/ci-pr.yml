@@ -9,8 +9,11 @@ name: CI · PR Check · Merge
 # merge made with the built-in GITHUB_TOKEN starts no `on: push` workflow,
 # so ci-main.yml would never run.
 #
-# Checks are `make check`: it builds the CLI and the SwiftUI app, runs the
-# CLI smoke tests, and verifies the ad hoc signature of the app bundle.
+# The checks run on the developer's Mac: `make local-check` runs `make check`
+# (build the CLI and the SwiftUI app, the CLI smoke tests, the ad hoc signature
+# of the app bundle) and records the source digest it tested. This workflow
+# only verifies that record on Linux. For a pull request the checkout is the
+# merge result, so a record made before dev moved on no longer matches.
 
 on:
   pull_request:
@@ -32,18 +35,22 @@ concurrency:
 
 jobs:
   check:
-    name: Build & smoke check
-    runs-on: macos-26
-    timeout-minutes: 30
+    name: Local check record
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: make check
-        run: make check
+      # The build and tests run on the developer's Mac (make local-check), which
+      # records the source digest it tested in .ci/local-check.json. Here only
+      # that record is checked against the sources, so no macOS runner is used.
+      - name: Verify .ci/local-check.json
+        run: scripts/verify-local-check.sh HEAD
 
   # The direct-merge fallback in workflow-merge-pull-requests.yml is safe
-  # here only because this job needs check: it runs after make check passed.
+  # here only because this job needs check: it runs after the local check record
+  # was verified for exactly these sources.
   merge_prs:
     name: Merge PR
     needs:

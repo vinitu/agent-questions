@@ -16,6 +16,23 @@ swift run agent-questions --help
 
 `make check` builds both products, runs the core test runner (152 checks) and the app state-machine/keyboard runner (229 checks), validates the shared agent skill contract, exercises the CLI, runs a hermetic CLI integration suite (`scripts/integration-test.sh`: LaunchServices attachment, stale-app rejection, cancellation during attachment, stub-app round trips, timeout, cancel, second-writer and closed-draft recovery in a temporary store via `$AGENT_QUESTIONS_STORE_DIR`) and verifies the signature of `dist/Agent Questions.app`.
 
+## Local Check and CI
+
+CI does not build on a macOS runner. The checks run on your Mac, and CI only verifies a record of them:
+
+```sh
+git commit ...            # the whole change, working tree clean
+make local-check          # runs make check and writes .ci/local-check.json
+git add .ci/local-check.json && git commit -m "Local check"
+git push
+```
+
+`make local-check` refuses a dirty working tree, runs `make check` (log in `.build/local-check.log`) and, only when it passes, writes `.ci/local-check.json`: the result, the macOS, architecture and Swift versions, the time, and the **source digest** — a SHA-256 over every file entry of the commit's tree except the record itself (`scripts/source-digest.sh`). Because the record is left out of the digest, committing it does not invalidate it.
+
+On every pull request into `dev` and every push to `dev`, CI runs `scripts/verify-local-check.sh` on Ubuntu: the record must exist, say `pass`, and carry the digest of the sources being merged or released. For a pull request the checkout is the merge result, so if `dev` moved on after your check, merge `dev` into the branch and run `make local-check` again. Any later edit to a source file makes the record stale; CI then stops before merging or tagging. `make verify-local-check` runs the same check locally, and `scripts/local-check-test.sh` (part of `make check`) tests it on synthetic commits.
+
+The record proves which sources were checked, not who checked them: it is a guard against forgetting the check, not a signature.
+
 The version comes from git, not from the sources: CI tags every merge into `dev` (`vX.Y.Z`), `make app` writes `git describe --tags` without the `v` into the app's `CFBundleShortVersionString`, and `agent-questions --version` prints the version of the app it would launch. `make version` shows the value a build would use.
 
 On Macs whose toolchain is the Command Line Tools (no Xcode), the Makefile builds against the bundled `MacOSX26.sdk`: the macOS 27 SDK expresses the SwiftUI property wrappers as macros whose plugin ships with full Xcode only. A full Xcode toolchain ignores this override and uses its default SDK.

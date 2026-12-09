@@ -32,16 +32,19 @@ concurrency:
 
 jobs:
   check:
-    name: Build & smoke check
+    name: Local check record
     if: ${{ github.ref == 'refs/heads/dev' }}
-    runs-on: macos-26
-    timeout-minutes: 30
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: make check
-        run: make check
+      # The build and tests run on the developer's Mac (make local-check), which
+      # records the source digest it tested in .ci/local-check.json. Here only
+      # that record is checked against the sources, so no macOS runner is used.
+      - name: Verify .ci/local-check.json
+        run: scripts/verify-local-check.sh HEAD
 
   determine_version:
     name: Detect version bump
