@@ -1,0 +1,160 @@
+# Agent Questions
+
+Agent Questions is a native macOS app where an AI agent asks the user a batch of questions and gets the answers back. The user answers each question in Russian by voice, with an answer button, or by typing. Voice uses the local microphone and on-device speech recognition. The app returns the answers to the agent when the user sends the batch; questions left without an answer are sent as `unanswered`.
+
+The typed and voice interview pipeline is implemented: the CLI validates a question batch, opens one SwiftUI interview window, and returns answers when the user sends the batch. The window is described in [Interview App](#interview-app) and the [mockup](docs/interview-mockup.html); the earlier Space-only design is kept in the [interview plan](docs/space-only-interview-plan.md). The app, session protocol, and agent integration are specified in [Requirements](docs/requirements.md). The build sequence is in the [Implementation Plan](docs/implementation-plan.md).
+
+## Build and Run
+
+Use macOS 26 or later and the Swift 6.2+ toolchain from Xcode or its Command Line Tools. The app bundle is ad hoc signed on the build Mac. A local build needs no Apple developer account.
+
+```sh
+make check
+make run
+swift run agent-questions --help
+```
+
+`make check` builds both products, runs the core test runner (152 checks) and the app state-machine/keyboard runner (229 checks), validates the shared agent skill contract, exercises the CLI, runs a hermetic CLI integration suite (`scripts/integration-test.sh`: LaunchServices attachment, stale-app rejection, cancellation during attachment, stub-app round trips, timeout, cancel, second-writer and closed-draft recovery in a temporary store via `$AGENT_QUESTIONS_STORE_DIR`) and verifies the signature of `dist/Agent Questions.app`.
+
+The version comes from git, not from the sources: CI tags every merge into `dev` (`vX.Y.Z`), `make app` writes `git describe --tags` without the `v` into the app's `CFBundleShortVersionString`, and `agent-questions --version` prints the version of the app it would launch. `make version` shows the value a build would use.
+
+On Macs whose toolchain is the Command Line Tools (no Xcode), the Makefile builds against the bundled `MacOSX26.sdk`: the macOS 27 SDK expresses the SwiftUI property wrappers as macros whose plugin ships with full Xcode only. A full Xcode toolchain ignores this override and uses its default SDK.
+
+## Install for Agents
+
+Install the CLI and signed app for the current macOS account, without sudo:
+
+```sh
+make check && make install
+```
+
+This copies `agent-questions` to `~/.local/bin` and Agent Questions.app to `~/Applications`. Ensure `~/.local/bin` is on `PATH`. The CLI locates the app in `dist/`, `~/Applications`, or `/Applications`; `$AGENT_QUESTIONS_APP_BUNDLE` overrides that lookup. `make install` replaces a previous current-user installation.
+
+The canonical shared skill is [`skills/agent-questions/SKILL.md`](skills/agent-questions/SKILL.md). To expose it from a consuming project, run these commands at that project's root, replacing the repository path with the actual checkout:
+
+```sh
+repo=/path/to/agent-questions
+mkdir -p .agents/skills .claude/skills
+ln -s "$repo/skills/agent-questions" .agents/skills/agent-questions
+ln -s "$repo/skills/agent-questions" .claude/skills/agent-questions
+```
+
+Codex discovers `.agents/skills/`; Claude Code discovers `.claude/skills/`. The `ln` commands deliberately fail rather than replace an existing skill. The skill launches interviews only on an explicit user request, retains the session ID across an interrupted wait, and returns validated ordered answers to the initiating task.
+
+## Agent Exchange CLI
+
+Commands:
+
+```sh
+agent-questions run --input questions.json --output answers.json [--timeout <seconds>]
+agent-questions resume <session-id> [--timeout <seconds>]
+agent-questions status <session-id>
+```
+
+- `run` validates the input (schema version 1, `ru-RU`, unique non-empty question ids, size limits), creates the session, records the output destination in the session state, opens the signed app with `--session <id>` and waits. On submission it writes the result atomically to the output path — exactly once; an existing output file is never overwritten.
+- `resume` finds a session by id and waits on its original output destination, even if the first launcher was interrupted or timed out. If an unfinished session has no live app holder, it reopens the signed app for that session; if the app is still open, it waits on the existing session. Only one CLI waiter can hold a session at a time.
+- `status` prints one machine-readable JSON line: `session_id`, `state` (`waiting`, `drafting`, `submitted`, `partial`), `result_status`, `output_path`, `holder_pid`.
+
+Exit codes: `0` success; `64` bad arguments; `65` invalid input; `66` unknown session or missing input file; `69` app missing or failed to launch; `70` internal error; `73` session exists, is held by another writer, or the output file already exists; `74` write failure; `75` the wait timed out; `130` cancelled by signal.
+
+Recoverability: a cancelled or timed-out wait leaves the session and its draft resumable and produces no output file. A launch failure removes the empty session so the id is reusable. `run` on an existing session id refuses with `73`; use `resume` or `status`. A second writer cannot take a live session: holder pids are recorded in lock files and dead-pid locks are reclaimed automatically.
+
+## Interview App
+
+One window, built for the fewest keys: the list of questions on the left, the selected question and its answer on the right. Each row shows a status icon and a preview of the answer; the last row, `Send`, shows a quiet send placeholder instead of a review list, and Enter there sends the batch. Clicking a row selects it. The design is in [docs/interview-mockup.html](docs/interview-mockup.html).
+
+The microphone opens by itself on a question that has no answer yet and no answer buttons, and the live transcript shows while you speak. A question with buttons waits for a number key or Space, so the room is not recorded as its answer. Then:
+
+| Key | Action |
+|---|---|
+| Enter | Keep what was said and go to the next question. On the `Send` row: send. |
+| Space | Pause the microphone (keeps what was said) or open it again. |
+| 1…6 | Press an answer button: the label becomes the answer, the next question opens. |
+| Any letter | Start typing; the answer field opens with that letter. |
+| Backspace | Withdraw the question (only when the agent allowed it); again to bring it back. |
+| Escape | Drop the current take. In the answer field: leave the field. |
+| Up/Down | Select a row. |
+| Command-Return | Send from anywhere. |
+
+The footer always shows the keys that work right now and `Send N/M ⌘↩`. Sending with open questions is allowed: they arrive as `unanswered` and the status is `partial`. Drafts autosave. Closing or quitting keeps a resumable draft and writes no result. A launch without a session does not leave an idle window; `resume` reopens an unfinished session when no live interview holds it.
+
+To keep the microphone closed until you press Space:
+
+```sh
+defaults write com.vinitu.agentquestions AutoListen -bool false
+```
+
+To let it open by itself on questions with buttons too:
+
+```sh
+defaults write com.vinitu.agentquestions AutoListenOnButtons -bool true
+```
+
+The result is bound to the session: `schema_version`, the matching `session_id`, the ordered source questions with all original fields, and `answer_text` only for `answered` items. A button answer also has `choice_id` (`yes`, `no` or the choice id). Withdrawn questions arrive as `withdrawn`.
+
+### Answer buttons
+
+A question can ask for buttons. All of them are optional:
+
+```json
+{
+  "id": "reminder",
+  "title": "Reminder",
+  "prompt": "Is a reminder needed?",
+  "yes": true,
+  "no": "No, not needed",
+  "withdraw": true,
+  "choices": [{"id": "later", "label": "Decide later"}]
+}
+```
+
+`title` is the short name shown in the list (the prompt is used without it). `yes` and `no` take `true` for the standard `Yes` / `No` label or a string for your own label. `withdraw: true` lets the user withdraw the question. `choices` holds up to four more buttons. The buttons are numbered in this order: yes, no, then the choices.
+
+## Session Storage
+
+The app was called Voice Questions until 2026-12-07 (repository `vinitu/voice-questions`, CLI `voice-questions`, bundle id `com.vinitu.voicequestions`). Sessions under the old `~/Library/Application Support/VoiceQuestions/` and the old `VOICE_QUESTIONS_*` variables are not read; the new bundle id asks for microphone and speech-recognition permission once, and `AutoListen` is read from `com.vinitu.agentquestions`.
+
+Sessions live in `~/Library/Application Support/AgentQuestions/sessions/<uuid>/` (directories `0700`, files `0600`), outside repositories and synced folders. Each holds `input.json`, `session.json` (state, result status, output path), an atomically saved `draft.json` separate from the final output, and `result.json` once submitted. User content never goes into logs; the CLI prints only counts and paths.
+
+## Speech
+
+New takes use the macOS default input. The window has no device picker or playback.
+
+The primary engine is `SpeechAnalyzer` + `DictationTranscriber` (`progressiveLongDictation`, `ru-RU`, on-device). It gives the live transcript while you speak and the same final text as `longDictation`. Russian dictation assets must be enabled once per Mac (Системные настройки → Клавиатура → Диктовка). When the dictation pipeline yields nothing, the recorded file is transcribed through `SFSpeechRecognizer` with `requiresOnDeviceRecognition` as the documented fallback. Measurements are recorded in [docs/prototype-evidence.md](docs/prototype-evidence.md).
+
+Every take is bound to its question. Enter moves on at once and the final text lands on its own question when it is ready; a dropped take is ignored. Silence or a failed take shows its error on the question and keeps any earlier answer; the microphone does not reopen there until you press Space. A denied permission or a missing device stops the microphone opening by itself. Draft text is cleaned from dictation-command markup before export.
+
+## AppleScript Debugging
+
+The signed bundle includes `AgentQuestions.sdef`. AppleScript targets the same live interview model as the keyboard; it cannot bypass capture, validation or export rules.
+
+```applescript
+tell application id "com.vinitu.agentquestions"
+    get {session id, selected row, question count, current question id, interview state}
+    type answer "Synthetic answer" -- sets the answer, stays on the question
+    next question                   -- Enter
+    choose option 1                 -- key 1
+    withdraw question               -- Backspace
+    toggle recording                -- Space
+    move up
+    move down
+    submit answers                  -- Command-Return
+end tell
+```
+
+Read-only properties: `session id`, `selected row` (one-based; `question count + 1` is the `Send` row), `question count`, `current question id`, `interview state` (`ready`, `starting`, `recording`, `transcribing`, `answered`, `withdrawn`, `failed`, `editing`, `review`, `sending`), `answer text`, `is recording`, `all decided` and `auto listen`. Query answer text only when needed for local debugging; do not put real transcripts into logs. `scripts/scripting-check.sh` drives the dictionary against a synthetic session through the waiting CLI. It turns `AutoListen` off for its run and restores it afterwards; it opens the interview on your desktop and needs the keyboard untouched while it runs (~20 s).
+
+## Review
+
+Install [RevMux](https://github.com/umputun/revmux) and authenticate Claude Code and Codex. `make review-config` shows the resolved `focused` profile. Create a review round and use the `scope` path printed by RevMux to describe the diff and checks reviewers should examine.
+
+```sh
+revmux new --task feature-review --run 01-initial
+revmux --task feature-review --run 01-initial
+```
+
+For changes to the interview, ask reviewers to check that accepted answers survive delayed updates and that the launcher reads only a result the user submitted. Use synthetic data for review context. RevMux keeps round files under `.revmux/tasks/`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

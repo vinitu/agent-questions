@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "session_id": "3b9e2668-7706-43c9-bf45-158457ec3456",
+  "locale": "ru-RU",
+  "questions": [
+    {
+      "id": "meeting-day",
+      "title": "Meeting day",
+      "prompt": "Which day should the trial meeting be on?",
+      "context": "The training schedule has two free days.",
+      "choices": [
+        {"id": "wed", "label": "Wednesday"},
+        {"id": "thu", "label": "Thursday"}
+      ],
+      "withdraw": true,
+      "source_ref": "example:training-schedule"
+    },
+    {
+      "id": "reminder",
+      "title": "Reminder",
+      "prompt": "Is a reminder needed a day before the meeting?",
+      "yes": true,
+      "no": "No, not needed"
+    }
+  ]
+}

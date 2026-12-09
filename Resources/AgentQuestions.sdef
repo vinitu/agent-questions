@@ -1,0 +1,81 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE dictionary SYSTEM "file://localhost/System/Library/DTDs/sdef.dtd">
+<dictionary title="Agent Questions Terminology">
+    <suite name="Agent Questions Suite" code="AQst"
+           description="Inspect and drive the active Agent Questions interview.">
+        <command name="move up" code="AQmvAQup"
+                 description="Select the previous question, or the last question from the submit row.">
+            <cocoa class="AQMoveUpCommand"/>
+        </command>
+        <command name="move down" code="AQmvAQdn"
+                 description="Select the next question or the final submit row.">
+            <cocoa class="AQMoveDownCommand"/>
+        </command>
+        <command name="toggle recording" code="AQrcAQtg"
+                 description="Pause or open the microphone on the selected question, following the Space rules.">
+            <cocoa class="AQToggleRecordingCommand"/>
+        </command>
+        <command name="type answer" code="AQanAQtp"
+                 description="Set the answer of the selected question without moving on.">
+            <direct-parameter type="text" description="Synthetic or user-approved answer text."/>
+            <cocoa class="AQTypeAnswerCommand"/>
+        </command>
+        <command name="next question" code="AQqnAQnx"
+                 description="Like Enter: keep the answer and select the next row; on the check row, send.">
+            <cocoa class="AQNextQuestionCommand"/>
+        </command>
+        <command name="choose option" code="AQopAQch"
+                 description="Like keys 1 to 6: answer with the numbered button and move on.">
+            <direct-parameter type="integer" description="Button number, starting at 1."/>
+            <cocoa class="AQChooseOptionCommand"/>
+        </command>
+        <command name="withdraw question" code="AQqnAQwd"
+                 description="Like Backspace: withdraw the selected question, or bring it back.">
+            <cocoa class="AQWithdrawQuestionCommand"/>
+        </command>
+        <command name="submit answers" code="AQsbAQsb"
+                 description="Like Command-Return: send the batch; questions without an answer go as unanswered.">
+            <cocoa class="AQSubmitAnswersCommand"/>
+        </command>
+
+        <class name="application" code="capp" description="Agent Questions application.">
+            <cocoa class="NSApplication"/>
+            <property name="session id" code="AQsi" type="text" access="r"
+                      description="UUID of the active session, or an empty string.">
+                <cocoa key="aqSessionID"/>
+            </property>
+            <property name="selected row" code="AQsr" type="integer" access="r"
+                      description="One-based selected row; question count + 1 is the submit row.">
+                <cocoa key="aqSelectedRow"/>
+            </property>
+            <property name="question count" code="AQqc" type="integer" access="r"
+                      description="Number of questions, excluding the submit row.">
+                <cocoa key="aqQuestionCount"/>
+            </property>
+            <property name="current question id" code="AQqi" type="text" access="r"
+                      description="Stable ID of the selected question, or an empty string on the submit row.">
+                <cocoa key="aqCurrentQuestionID"/>
+            </property>
+            <property name="interview state" code="AQis" type="text" access="r"
+                      description="Current stage: ready, starting, recording, transcribing, answered, withdrawn, failed, editing, review, or sending.">
+                <cocoa key="aqInterviewState"/>
+            </property>
+            <property name="answer text" code="AQat" type="text" access="r"
+                      description="Answer text of the selected question; query only when needed for local debugging.">
+                <cocoa key="aqAnswerText"/>
+            </property>
+            <property name="is recording" code="AQir" type="boolean" access="r"
+                      description="True only while the microphone is actively recording.">
+                <cocoa key="aqRecording"/>
+            </property>
+            <property name="all decided" code="AQaa" type="boolean" access="r"
+                      description="True when every question is answered, skipped or withdrawn.">
+                <cocoa key="aqAllDecided"/>
+            </property>
+            <property name="auto listen" code="AQal" type="boolean" access="r"
+                      description="True while the microphone opens by itself on a question without an answer.">
+                <cocoa key="aqListening"/>
+            </property>
+        </class>
+    </suite>
+</dictionary>

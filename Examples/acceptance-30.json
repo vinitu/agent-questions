@@ -1,0 +1,212 @@
+{
+  "schema_version": 1,
+  "session_id": "a9b900a6-23a6-4afa-9229-c4a31a18d22e",
+  "locale": "ru-RU",
+  "questions": [
+    {
+      "id": "q01",
+      "title": "Trial meeting day",
+      "prompt": "Which day should the trial meeting be on?"
+    },
+    {
+      "id": "q02",
+      "title": "Meeting time",
+      "prompt": "Which time is better for the meeting?",
+      "context": "Morning and afternoon are free in the schedule."
+    },
+    {
+      "id": "q03",
+      "title": "Invoice address",
+      "prompt": "Where should the invoice go after payment?",
+      "source_ref": "example:acceptance-30/choices"
+    },
+    {
+      "id": "q04",
+      "title": "Out of scope",
+      "prompt": "What is out of scope?"
+    },
+    {
+      "id": "q05",
+      "title": "Who pays the invoice",
+      "prompt": "Who is responsible for paying the invoice?"
+    },
+    {
+      "id": "q06",
+      "title": "Check-up date",
+      "prompt": "Name the date of the next check-up",
+      "source_ref": "example:acceptance-30/date"
+    },
+    {
+      "id": "q07",
+      "title": "Meeting reminder",
+      "prompt": "Is a reminder needed before the meeting?",
+      "context": "The reminder comes in advance if needed."
+    },
+    {
+      "id": "q08",
+      "title": "Invoice format",
+      "prompt": "Which invoice format is more convenient?",
+      "choices": [
+        {
+          "id": "link",
+          "label": "Link"
+        },
+        {
+          "id": "pdf",
+          "label": "PDF file"
+        }
+      ]
+    },
+    {
+      "id": "q09",
+      "title": "Team for the coach",
+      "prompt": "Which team should the new coach join?",
+      "source_ref": "example:acceptance-30/plain"
+    },
+    {
+      "id": "q10",
+      "title": "What to avoid",
+      "prompt": "What should this task avoid?"
+    },
+    {
+      "id": "q11",
+      "title": "Project budget",
+      "prompt": "What budget is set for the project?"
+    },
+    {
+      "id": "q12",
+      "title": "Holiday start",
+      "prompt": "When does the holiday start?",
+      "source_ref": "example:acceptance-30/date"
+    },
+    {
+      "id": "q13",
+      "title": "Contact when locked out",
+      "prompt": "Whom to write to when access is blocked?",
+      "context": "The support contact is on the wiki."
+    },
+    {
+      "id": "q14",
+      "title": "New coach's name",
+      "prompt": "What is the new coach's name?"
+    },
+    {
+      "id": "q15",
+      "title": "Meeting recordings",
+      "prompt": "Where to keep meeting recordings?",
+      "choices": [
+        {
+          "id": "cloud",
+          "label": "Cloud"
+        },
+        {
+          "id": "local",
+          "label": "Local"
+        }
+      ],
+      "source_ref": "example:acceptance-30/choices"
+    },
+    {
+      "id": "q16",
+      "title": "Files not to overwrite",
+      "prompt": "Which files must not be overwritten?"
+    },
+    {
+      "id": "q17",
+      "title": "Demo minutes",
+      "prompt": "How many minutes are set for the demo?"
+    },
+    {
+      "id": "q18",
+      "title": "Report deadline",
+      "prompt": "When is the report due?",
+      "source_ref": "example:acceptance-30/date"
+    },
+    {
+      "id": "q19",
+      "title": "Questions for the client",
+      "prompt": "What to clarify with the client before the start?",
+      "context": "The client has two open questions."
+    },
+    {
+      "id": "q20",
+      "title": "Test bench",
+      "prompt": "Who prepares the test bench?"
+    },
+    {
+      "id": "q21",
+      "title": "Urgent channel",
+      "prompt": "Which channel is for urgent questions?",
+      "choices": [
+        {
+          "id": "slack",
+          "label": "Slack"
+        },
+        {
+          "id": "phone",
+          "label": "Phone"
+        }
+      ],
+      "source_ref": "example:acceptance-30/choices"
+    },
+    {
+      "id": "q22",
+      "title": "SDK version",
+      "prompt": "Which SDK version is the target?"
+    },
+    {
+      "id": "q23",
+      "title": "Documentation gaps",
+      "prompt": "What is missing in the current documentation?"
+    },
+    {
+      "id": "q24",
+      "title": "Backup slot",
+      "prompt": "Is a backup slot needed for the demo?",
+      "context": "The demo is planned for an hour.",
+      "source_ref": "example:acceptance-30/context"
+    },
+    {
+      "id": "q25",
+      "title": "Subscription end",
+      "prompt": "When does the subscription end?"
+    },
+    {
+      "id": "q26",
+      "title": "Pull request reviews",
+      "prompt": "Who reviews pull requests?"
+    },
+    {
+      "id": "q27",
+      "title": "Infrastructure notes",
+      "prompt": "Are infrastructure notes needed?",
+      "source_ref": "example:acceptance-30/plain"
+    },
+    {
+      "id": "q28",
+      "title": "Retro venue",
+      "prompt": "Where to hold the retro?",
+      "choices": [
+        {
+          "id": "office",
+          "label": "Office"
+        },
+        {
+          "id": "online",
+          "label": "Online"
+        }
+      ]
+    },
+    {
+      "id": "q29",
+      "title": "Metrics left out",
+      "prompt": "Which metrics do we not count?"
+    },
+    {
+      "id": "q30",
+      "title": "Before the pilot",
+      "prompt": "What else to clarify before the pilot?",
+      "source_ref": "example:acceptance-30/plain"
+    }
+  ]
+}

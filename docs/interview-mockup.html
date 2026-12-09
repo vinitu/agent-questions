@@ -1,0 +1,544 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Agent Questions — interview mockup (fewer actions)</title>
+<!--
+  Proposal: the same interview with fewer keys and fewer actions.
+  Compare with interview-mockup.html (the current app).
+
+  Rules of this version:
+  - No "draft" and no separate "accept" step: whatever is in the answer is the answer.
+  - The microphone opens by itself on an unanswered question (toggle above the window).
+    The transcript appears live while you speak.
+  - Enter = "done, next question". It stops the microphone and keeps what was said.
+  - 1..6 = answer button (yes / no / up to 4 choices): one key answers and moves on.
+  - Saying a button's words ("yes", "thursday") highlights that button; Enter keeps the spoken text.
+  - Any letter starts typing straight into the answer; no click needed. Esc leaves the field.
+  - Space pauses or resumes the microphone. ⌫ withdraws the question or brings it back.
+  - The list shows each answer under its question, so the last screen is only a check.
+  - Cmd+Enter or the footer button sends at any moment.
+  All questions and answers are synthetic.
+-->
+<style>
+  :root {
+    color-scheme: light;
+    --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", sans-serif;
+    --page-bg: #dfe3ea; --page-fg: #1d1d1f; --page-muted: #6e6e73;
+    --panel-bg: rgba(255,255,255,.72); --panel-border: rgba(0,0,0,.08);
+    --win-radius: 16px; --win-shadow: 0 24px 60px rgba(0,0,0,.22), 0 0 0 .5px rgba(0,0,0,.18);
+    --win-bg: #f6f6f6; --separator: rgba(0,0,0,.10);
+    --sidebar-bg: rgba(0,0,0,.035); --sidebar-w: 300px;
+    --label: rgba(0,0,0,.88); --secondary: rgba(0,0,0,.50); --tertiary: rgba(0,0,0,.30);
+    --accent: #007aff; --accent-12: rgba(0,122,255,.12);
+    --green: #28cd41; --red: #ff3b30; --orange: #ff9500;
+    --card-bg: #ffffff; --card-border: rgba(0,0,0,.10);
+    --fs-prompt: 20px; --fs-body: 13px; --fs-answer: 16px; --fs-small: 12px; --fs-tiny: 10.5px;
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --page-bg: #111214; --page-fg: #f5f5f7; --page-muted: #98989d;
+    --panel-bg: rgba(40,40,44,.8); --panel-border: rgba(255,255,255,.08);
+    --win-shadow: 0 24px 60px rgba(0,0,0,.6), 0 0 0 .5px rgba(255,255,255,.14);
+    --win-bg: #1f1f21; --separator: rgba(255,255,255,.10);
+    --sidebar-bg: rgba(255,255,255,.035);
+    --label: rgba(255,255,255,.90); --secondary: rgba(255,255,255,.55); --tertiary: rgba(255,255,255,.28);
+    --accent: #0a84ff; --accent-12: rgba(10,132,255,.18);
+    --green: #32d74b; --red: #ff453a; --orange: #ff9f0a;
+    --card-bg: #19191a; --card-border: rgba(255,255,255,.10);
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body {
+    font: var(--fs-body)/1.35 var(--font); background: var(--page-bg); color: var(--page-fg);
+    min-height: 100vh; display: flex; flex-direction: column; align-items: center;
+    padding: 20px 24px 40px; gap: 18px; -webkit-font-smoothing: antialiased;
+  }
+
+  /* ---------- controls around the window (not part of the app) ---------- */
+  .panel { width: min(1100px, 100%); background: var(--panel-bg); border: 1px solid var(--panel-border);
+           border-radius: 12px; padding: 10px 12px; }
+  .panel h2 { font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em;
+              color: var(--page-muted); margin: 0 0 8px; }
+  .row { display: flex; gap: 22px; align-items: flex-start; flex-wrap: wrap; }
+  .presets, .seg { display: flex; flex-wrap: wrap; gap: 6px; }
+  .presets button, .seg button {
+    font: 12px var(--font); color: var(--page-fg); background: transparent;
+    border: 1px solid var(--panel-border); border-radius: 999px; padding: 4px 10px; cursor: pointer;
+  }
+  .presets button:hover, .seg button:hover { background: rgba(127,127,127,.12); }
+  .presets button.on, .seg button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .counter { font: 600 22px var(--font); font-variant-numeric: tabular-nums; }
+  .counter small { font: 12px var(--font); color: var(--page-muted); margin-left: 6px; }
+  .legend { color: var(--page-muted); font-size: 12px; line-height: 1.7; }
+  .legend kbd, .compare kbd { font: 11px var(--font); border: 1px solid var(--panel-border); border-radius: 5px;
+                padding: 0 5px; background: rgba(127,127,127,.1); color: var(--page-fg); }
+  .compare { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .compare th, .compare td { text-align: left; padding: 5px 8px; border-top: 1px solid var(--panel-border); vertical-align: top; }
+  .compare th { color: var(--page-muted); font-weight: 600; }
+  .compare td:last-child, .compare td:nth-child(2) { font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+  /* ---------- the window ---------- */
+  .window { width: 920px; height: 640px; flex: none; border-radius: var(--win-radius); overflow: hidden;
+            background: var(--win-bg); box-shadow: var(--win-shadow); display: flex; flex-direction: column; color: var(--label); }
+  .titlebar { height: 30px; flex: none; position: relative; display: flex; align-items: center; justify-content: center;
+              font-size: 13px; font-weight: 600; color: var(--secondary); border-bottom: 1px solid var(--separator); }
+  .lights { position: absolute; left: 12px; top: 50%; transform: translateY(-50%); display: flex; gap: 8px; }
+  .lights i { width: 12px; height: 12px; border-radius: 50%; display: block; }
+  .lights i:nth-child(1) { background: #ff5f57; } .lights i:nth-child(2) { background: #febc2e; } .lights i:nth-child(3) { background: #28c840; }
+  .content { flex: 1; display: flex; min-height: 0; }
+
+  /* left: clickable list with answer previews */
+  .sidebar { width: var(--sidebar-w); flex: none; overflow-y: auto; background: var(--sidebar-bg);
+             border-right: 1px solid var(--separator); padding: 10px 8px; display: flex; flex-direction: column; gap: 2px; }
+  .item { display: grid; grid-template-columns: 18px 1fr; gap: 2px 8px; padding: 8px 10px; border-radius: 10px; cursor: pointer; }
+  .item:hover { background: color-mix(in srgb, var(--label) 6%, transparent); }
+  .item.current, .item.current:hover { background: var(--accent-12); }
+  .item .dot { grid-row: span 2; width: 16px; height: 16px; margin-top: 1px; color: var(--tertiary); }
+  .item.answered .dot { color: var(--green); }
+  .item.withdrawn .dot { color: var(--orange); }
+  .item.live .dot { color: var(--red); }
+  .item .q { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .item.withdrawn .q { color: var(--secondary); }
+  .item .a { font-size: var(--fs-small); color: var(--secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .item .a.empty { color: var(--tertiary); }
+  .item .a.live { color: var(--red); }
+  .item.final { margin-top: 6px; grid-template-columns: 18px 1fr; align-items: center; }
+  .item.final .q { color: var(--muted, #8a8a8e); }
+  .stage.sendph { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: var(--muted, #8a8a8e); opacity: .8; }
+  .stage.sendph .plane svg { width: 40px; height: 40px; opacity: .5; }
+
+  /* right */
+  .main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .stage { flex: 1; min-height: 0; padding: 26px 28px 12px; display: flex; flex-direction: column; gap: 12px; }
+  .qhead { display: flex; align-items: flex-start; gap: 12px; }
+  .prompt { flex: 1; margin: 2px 0 0; font-size: var(--fs-prompt); font-weight: 600; line-height: 1.25; }
+  .withdrawn .prompt { color: var(--secondary); }
+  .context { margin: 0; color: var(--secondary); }
+  .linkbtn { flex: none; font: var(--fs-small) var(--font); color: var(--secondary); background: none; border: 0;
+             cursor: pointer; padding: 4px 0; display: inline-flex; gap: 6px; align-items: center; }
+  .linkbtn:hover { color: var(--label); }
+  .linkbtn.on { color: var(--orange); font-weight: 600; }
+  .k { font: 600 var(--fs-tiny) var(--font); color: var(--secondary); padding: 1px 6px; border-radius: 999px;
+       border: 1px solid color-mix(in srgb, var(--secondary) 45%, transparent); }
+
+  .opts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+  .opt { display: inline-flex; align-items: center; gap: 8px; font: var(--fs-body) var(--font); color: var(--label);
+         background: var(--card-bg); border: 1px solid var(--card-border); border-radius: 10px; padding: 8px 12px 8px 8px; cursor: pointer;
+         transition: background .15s, border-color .15s; }
+  .opt:hover { border-color: color-mix(in srgb, var(--label) 35%, transparent); }
+  .opt .n { font: 600 var(--fs-tiny) var(--font); color: var(--secondary); width: 18px; height: 18px; border-radius: 6px;
+            display: inline-grid; place-items: center; background: color-mix(in srgb, var(--secondary) 14%, transparent); }
+  .opt.heard { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-12); }
+  .opt.on { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .opt.on .n { color: #fff; background: rgba(255,255,255,.25); }
+
+  .answer { flex: 1; min-height: 120px; display: flex; flex-direction: column; margin-top: 6px;
+            background: var(--card-bg); border: 1px solid var(--card-border); border-radius: 14px; padding: 14px 16px; position: relative; }
+  .answer.typing { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-12); }
+  .answer.live { border-color: color-mix(in srgb, var(--red) 55%, transparent); }
+  .answer textarea { flex: 1; resize: none; border: 0; outline: none; background: transparent; padding: 0;
+                     font: var(--fs-answer)/1.45 var(--font); color: var(--label); }
+  .answer textarea::placeholder { color: var(--tertiary); }
+  .answer .volatile { color: var(--tertiary); }
+  .livetext { flex: 1; font: var(--fs-answer)/1.45 var(--font); white-space: pre-wrap; }
+  .caret { display: inline-block; width: 2px; height: 1.1em; vertical-align: -2px; background: var(--red); margin-left: 1px;
+           animation: blink 1s steps(1) infinite; }
+  @keyframes blink { 50% { opacity: 0; } }
+  .abar { display: flex; align-items: center; gap: 12px; margin-top: 8px; min-height: 24px; }
+  .heardnote { flex: 1; font-size: var(--fs-small); color: var(--accent); }
+
+  .mic { margin-left: auto; flex: none; display: inline-flex; align-items: center; gap: 8px;
+         font-size: var(--fs-small); color: var(--secondary); background: none; border: 0; cursor: pointer; padding: 4px 6px; border-radius: 8px; }
+  .mic:hover { background: color-mix(in srgb, var(--label) 6%, transparent); }
+  .mic .bars { display: inline-flex; gap: 2px; align-items: center; height: 14px; }
+  .mic .bars i { width: 3px; border-radius: 2px; background: var(--tertiary); height: 4px; }
+  .mic.on { color: var(--red); }
+  .mic.on .bars i { background: var(--red); animation: lvl .9s ease-in-out infinite; }
+  .mic.on .bars i:nth-child(2) { animation-delay: .15s } .mic.on .bars i:nth-child(3) { animation-delay: .3s }
+  .mic.on .bars i:nth-child(4) { animation-delay: .45s } .mic.on .bars i:nth-child(5) { animation-delay: .6s }
+  @keyframes lvl { 0%,100% { height: 4px } 50% { height: 14px } }
+
+  .footer { flex: none; display: flex; align-items: center; gap: 14px; padding: 10px 16px 12px 28px;
+            border-top: 1px solid var(--separator); min-height: 52px; }
+  .hints { flex: 1; display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: center; font-size: var(--fs-small); color: var(--secondary); }
+  .hints span { display: inline-flex; gap: 6px; align-items: center; }
+  .hints .k { color: var(--label); }
+  .hints .status { color: var(--label); }
+  .send { flex: none; display: inline-flex; align-items: center; gap: 8px; font: 600 var(--fs-body) var(--font);
+          color: #fff; background: var(--accent); border: 0; border-radius: 999px; padding: 8px 14px; cursor: pointer; }
+  .send.quiet { background: color-mix(in srgb, var(--label) 8%, transparent); color: var(--label); font-weight: 500; }
+  .send .k { color: inherit; border-color: color-mix(in srgb, currentColor 45%, transparent); }
+  .send:disabled { opacity: .5; cursor: default; }
+
+  /* final check */
+  .summary { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; }
+  .srow { display: grid; grid-template-columns: 18px 1fr; gap: 2px 10px; padding: 8px 10px; border-radius: 10px; cursor: pointer; }
+  .srow:hover { background: color-mix(in srgb, var(--label) 6%, transparent); }
+  .srow .dot { grid-row: span 2; width: 16px; height: 16px; margin-top: 1px; color: var(--tertiary); }
+  .srow.answered .dot { color: var(--green); } .srow.withdrawn .dot { color: var(--orange); }
+  .srow .q { color: var(--secondary); font-size: var(--fs-small); }
+  .srow .a { font-size: 14px; }
+  .srow .a.empty { color: var(--orange); }
+  .unavailable { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; text-align: center; }
+  .unavailable svg { width: 44px; height: 44px; color: var(--green); }
+  .unavailable h3 { margin: 0; font-size: 18px; }
+  .unavailable p { margin: 0; color: var(--secondary); }
+</style>
+</head>
+<body>
+
+<div class="panel">
+  <div class="row">
+    <div style="flex:1;min-width:420px">
+      <h2>State</h2>
+      <div class="presets" id="presets"></div>
+    </div>
+    <div>
+      <h2>Microphone</h2>
+      <div class="seg" id="automic">
+        <button data-v="1">Opens by itself</button>
+        <button data-v="0">On Space</button>
+      </div>
+      <h2 style="margin-top:12px">Theme</h2>
+      <div class="seg" id="theme">
+        <button data-theme="light">Light</button>
+        <button data-theme="dark">Dark</button>
+      </div>
+    </div>
+    <div>
+      <h2>Your actions</h2>
+      <div class="counter"><span id="count">0</span><small>keys and clicks</small></div>
+    </div>
+  </div>
+</div>
+
+<div class="window">
+  <div class="titlebar"><div class="lights"><i></i><i></i><i></i></div>Agent Questions</div>
+  <div class="content" id="content"></div>
+</div>
+
+<div class="panel legend">
+  <kbd>Enter</kbd> — done, next question (on the last row — send) ·
+  <kbd>1</kbd>–<kbd>6</kbd> — answer button ·
+  any letter — type the answer, <kbd>Esc</kbd> — leave the field ·
+  <kbd>Space</kbd> — pause the microphone ·
+  <kbd>⌫</kbd> — withdraw a question or restore it ·
+  <kbd>↑</kbd> <kbd>↓</kbd> or a click — another question ·
+  <kbd>⌘</kbd><kbd>Enter</kbd> — send at once.
+  Speech is simulated: the words appear by themselves.
+</div>
+
+<div class="panel">
+  <h2>Actions per question</h2>
+  <table class="compare">
+    <tr><th>How you answer</th><th>Before</th><th>Proposal</th><th>Why</th></tr>
+    <tr><td>By voice</td><td><kbd>Space</kbd> <kbd>Space</kbd> <kbd>Enter</kbd> = 3</td><td><kbd>Enter</kbd> = 1</td>
+        <td>the microphone opens by itself, the text shows at once, and Enter stops the recording, saves and moves on</td></tr>
+    <tr><td>By button (yes / no / option)</td><td>no buttons</td><td><kbd>1</kbd>–<kbd>6</kbd> = 1</td>
+        <td>one key answers and moves on; "yes" or "thursday" said aloud highlights the button</td></tr>
+    <tr><td>By typing</td><td>click, type, <kbd>Enter</kbd>, <kbd>↓</kbd> = 3 + typing</td><td>type, <kbd>Enter</kbd> = 1 + typing</td>
+        <td>typing starts with the first letter, no click; Enter moves on at once</td></tr>
+    <tr><td>Fix an answer</td><td>go there, click, edit, <kbd>Enter</kbd></td><td>click the question, edit, <kbd>Enter</kbd></td>
+        <td>no "draft" and "accept": what is written is the answer</td></tr>
+    <tr><td>Send</td><td>go to the row, <kbd>Enter</kbd></td><td><kbd>Enter</kbd> on the Send row or <kbd>⌘</kbd><kbd>Enter</kbd> at any time</td>
+        <td>the answers show in the list, so the last row asks for no review</td></tr>
+  </table>
+</div>
+
+<script>
+// ---------- icons ----------
+const DOT = {
+  empty: '<svg viewBox="0 0 16 16" class="dot"><circle cx="8" cy="8" r="6.25" fill="none" stroke="currentColor" stroke-width="1.5"/></svg>',
+  answered: '<svg viewBox="0 0 16 16" class="dot"><circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M4.8 8.3l2.1 2.1 4.3-4.6" fill="none" stroke="var(--win-bg)" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+  withdrawn: '<svg viewBox="0 0 16 16" class="dot"><circle cx="8" cy="8" r="7" fill="currentColor"/><path d="M5.5 5.5l5 5M10.5 5.5l-5 5" stroke="var(--win-bg)" stroke-width="1.7" stroke-linecap="round"/></svg>',
+  live: '<svg viewBox="0 0 16 16" class="dot"><rect x="5.2" y="1" width="5.6" height="9" rx="2.8" fill="currentColor"/><path d="M3 7.5a5 5 0 0 0 10 0M8 12.5V15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>',
+  send: '<svg viewBox="0 0 16 16" class="dot" style="color:inherit"><path d="M15 1L1 7l5 2 2 5z" fill="currentColor"/></svg>',
+};
+const DONE = '<svg viewBox="0 0 44 44"><circle cx="22" cy="22" r="20" fill="currentColor"/><path d="M13 22.5l6 6 12-13" fill="none" stroke="var(--win-bg)" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+// ---------- synthetic batch ----------
+// Optional per question: yes (true or a label), no (true or a label), choices (max 4), withdraw.
+const QUESTIONS = [
+  { id: 'meeting-day', prompt: 'Which day should the trial meeting be on?',
+    context: 'The training schedule has two free days.',
+    choices: [{ id: 'wed', label: 'Wednesday' }, { id: 'thu', label: 'Thursday' }], withdraw: true },
+  { id: 'reminder', prompt: 'Is a reminder needed a day before the meeting?', yes: true, no: true },
+  { id: 'format', prompt: 'In person or by video call?',
+    choices: [{ id: 'office', label: 'In the office' }, { id: 'video', label: 'Video call' }, { id: 'mixed', label: 'Mixed' }] },
+  { id: 'release', prompt: 'Do we move the release to next week?',
+    context: 'Two planned tasks are still in progress. The agent changes the dates in the tracker from the answer.',
+    yes: 'Yes, move it', no: 'No, we release',
+    choices: [{ id: 'two-days', label: 'Shift by 2 days' }, { id: 'partial', label: 'Release without two tasks' },
+              { id: 'ask-team', label: 'Ask the team' }, { id: 'later', label: 'Decide tomorrow' }], withdraw: true },
+  { id: 'agenda', prompt: 'What must the first meeting cover?', context: 'The agent prepares the agenda from this answer.' },
+  { id: 'guests', prompt: 'Whom else to invite besides the project team?', yes: 'Everyone on the list', no: 'Nobody', withdraw: true },
+];
+const SPEECH = {
+  'meeting-day': 'Let\'s do Thursday, after lunch, around three.',
+  'reminder': 'Yes, needed, better in the morning.',
+  'format': 'By video call, send the link in advance.',
+  'release': 'Shift by two days, no more.',
+  'agenda': 'The first stage deadlines and who owns what.',
+  'guests': 'Nobody, just the team.',
+};
+function buttons(q) {
+  const b = [];
+  if (q.yes) b.push({ label: q.yes === true ? 'Yes' : q.yes, words: ['yes', 'да'] });
+  if (q.no) b.push({ label: q.no === true ? 'No' : q.no, words: ['no', 'нет'] });
+  (q.choices || []).slice(0, 4).forEach(c => b.push({ label: c.label, words: [] }));
+  b.forEach(x => x.stems = x.label.toLowerCase().split(/[^а-яёa-z0-9]+/).filter(w => w.length >= 4).map(w => w.slice(0, 5)));
+  return b;
+}
+// Which button the spoken text points at: an exact yes/no word, or a 5-letter stem of a label word.
+function heard(q, text) {
+  const words = text.toLowerCase().split(/[^а-яёa-z0-9]+/).filter(Boolean);
+  const list = buttons(q);
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].words.some(w => words[0] === w)) return i;
+    if (list[i].stems.some(st => words.some(w => w.startsWith(st)))) return i;
+  }
+  return -1;
+}
+
+// ---------- state ----------
+let S, autoMic = true, actions = 0, timers = [];
+function fresh() {
+  return { phase: 'interview', sel: 0, answers: {}, withdrawn: {},
+           mic: 'off', live: '', liveWords: 0, typing: false, sending: false };
+}
+const n = () => QUESTIONS.length;
+const cur = () => S.sel < n() ? QUESTIONS[S.sel] : null;
+const ans = q => S.answers[q.id] || null;
+const state = q => S.withdrawn[q.id] ? 'withdrawn' : (ans(q) && ans(q).text.trim() ? 'answered' : 'empty');
+const decided = () => QUESTIONS.filter(q => state(q) !== 'empty').length;
+const later = (ms, fn) => { const t = setTimeout(fn, ms); timers.push(t); return t; };
+const stopTimers = () => { timers.forEach(clearTimeout); timers = []; };
+const bump = () => { actions++; document.getElementById('count').textContent = actions; };
+
+// ---------- microphone simulation ----------
+function micOn() {
+  const q = cur(); if (!q || S.withdrawn[q.id]) return;
+  stopTimers(); S.mic = 'on'; S.live = ''; S.liveWords = 0; S.typing = false;
+  const words = SPEECH[q.id].split(' ');
+  const step = () => {
+    if (S.mic !== 'on' || cur() !== q) return;
+    if (S.liveWords < words.length) {
+      S.liveWords++; S.live = words.slice(0, S.liveWords).join(' '); render();
+      later(S.liveWords === 1 ? 900 : 260, step);
+    }
+  };
+  later(700, step); render();
+}
+// Keep what was said (if anything) and close the microphone.
+function micKeep() {
+  const q = cur();
+  if (S.mic === 'on' && q && S.live.trim()) S.answers[q.id] = { text: S.live, choice: heard(q, S.live), via: 'voice' };
+  stopTimers(); S.mic = 'off'; S.live = '';
+}
+function micDrop() { stopTimers(); S.mic = 'off'; S.live = ''; }
+// The microphone opens by itself on a question that has no answer yet.
+function arrive() {
+  const q = cur();
+  if (autoMic && q && state(q) === 'empty') micOn(); else render();
+}
+
+// ---------- actions ----------
+function go(i) {
+  i = Math.max(0, Math.min(n(), i));
+  micKeep(); S.typing = false; S.sel = i; arrive();
+}
+function next() { go(S.sel + 1); }
+function choose(i) {
+  const q = cur(); const b = q && buttons(q)[i]; if (!b) return;
+  micDrop(); S.withdrawn[q.id] = false;
+  S.answers[q.id] = { text: b.label, choice: i, via: 'button' }; next();
+}
+function toggleWithdraw() {
+  const q = cur(); if (!q || !q.withdraw) return;
+  if (S.withdrawn[q.id]) { S.withdrawn[q.id] = false; arrive(); return; }
+  micDrop(); S.typing = false; S.withdrawn[q.id] = true; next();
+}
+function toggleMic() {
+  if (!cur()) return;
+  if (S.mic === 'on') { micKeep(); render(); } else micOn();
+}
+function startTyping() {
+  const q = cur(); if (!q) return;
+  micKeep(); S.withdrawn[q.id] = false; S.typing = true; render();
+}
+function send() {
+  if (S.sending) return;
+  micKeep(); S.typing = false; S.sending = true; render();
+  later(700, () => { S.phase = 'done'; S.sending = false; render(); });
+}
+
+document.addEventListener('keydown', e => {
+  if (e.target.closest && e.target.closest('.panel')) return;
+  if (S.phase !== 'interview' || S.sending) return;
+  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); bump(); send(); return; }
+  if (S.typing) {
+    if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); bump(); S.typing = false; next(); }
+    else if (e.key === 'Escape') { e.preventDefault(); bump(); S.typing = false; render(); }
+    return;  // every other key types
+  }
+  if (e.repeat && (e.key === 'Enter' || e.key === ' ')) return;
+  const q = cur();
+  if (e.key === 'Enter') { e.preventDefault(); bump(); q ? next() : send(); }
+  else if (e.key === 'ArrowDown') { e.preventDefault(); bump(); go(S.sel + 1); }
+  else if (e.key === 'ArrowUp') { e.preventDefault(); bump(); go(S.sel - 1); }
+  else if (!q) return;
+  else if (e.key === ' ') { e.preventDefault(); bump(); toggleMic(); }
+  else if (/^Digit[1-6]$/.test(e.code)) { e.preventDefault(); bump(); choose(Number(e.code.slice(5)) - 1); }
+  else if (e.key === 'Backspace' || e.key === 'Delete') { e.preventDefault(); bump(); toggleWithdraw(); }
+  else if (e.key === 'Escape' && S.mic === 'on') { e.preventDefault(); bump(); micDrop(); render(); }
+  else if (e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    // First letter starts typing: it is appended to the current answer.
+    e.preventDefault(); bump(); startTyping();
+    const ta = document.querySelector('.answer textarea');
+    const old = (ans(q) && ans(q).text) || '';
+    ta.value = old ? old + ' ' + e.key : e.key;
+    S.answers[q.id] = { text: ta.value, choice: -1, via: 'typed' };
+    ta.setSelectionRange(ta.value.length, ta.value.length); renderList();
+  }
+});
+
+// ---------- render ----------
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+function listHTML() {
+  const rows = QUESTIONS.map((q, i) => {
+    const st = state(q); const isLive = S.mic === 'on' && S.sel === i;
+    const a = ans(q);
+    const preview = isLive ? `<div class="a live">${S.live ? esc(S.live) : 'Listening…'}</div>`
+      : st === 'withdrawn' ? '<div class="a empty">Withdrawn</div>'
+      : a && a.text.trim() ? `<div class="a">${esc(a.text)}</div>` : '<div class="a empty">No answer</div>';
+    return `<div class="item ${st} ${isLive ? 'live' : ''} ${S.sel === i ? 'current' : ''}" data-i="${i}">
+      ${isLive ? DOT.live : DOT[st]}<div class="q">${esc(q.prompt)}</div>${preview}</div>`;
+  }).join('');
+  return rows + `<div class="item final ${S.sel === n() ? 'current' : ''}" data-i="${n()}">${DOT.send}<div class="q">Send</div></div>`;
+}
+function renderList() { const el = document.querySelector('.sidebar'); if (el) el.innerHTML = listHTML(); }
+
+function hint(k, verb) { return `<span><span class="k">${k}</span>${verb}</span>`; }
+function hintsHTML(q) {
+  if (!q) return hint('Enter', 'Send') + hint('↑', 'Back to questions');
+  const st = state(q); const hasBtn = buttons(q).length > 0; const nb = buttons(q).length;
+  const digits = hasBtn ? hint(nb > 1 ? `1–${nb}` : '1', 'Option') : '';
+  if (S.typing) return hint('Enter', 'Done, next') + hint('Esc', 'Leave the field') + hint('⇧Enter', 'New line');
+  if (st === 'withdrawn') return '<span class="status">Question withdrawn</span>' + hint('⌫', 'Restore') + hint('Enter', 'Next');
+  if (S.mic === 'on') {
+    return S.live
+      ? hint('Enter', 'Done, next') + hint('Esc', 'Discard') + digits
+      : '<span class="status">Speak or</span>' + digits + hint('A–Z', 'Type') + hint('Enter', 'Skip');
+  }
+  if (st === 'answered') return hint('Enter', 'Next') + hint('Space', 'Speak again') + hint('A–Z', 'Add text');
+  return hint('Space', 'Speak') + digits + hint('A–Z', 'Type') + hint('Enter', 'Skip');
+}
+
+function stageHTML(q) {
+  if (!q) {
+    // The Send row asks for no review: a quiet placeholder, Enter sends.
+    return `<div class="stage sendph"><div class="plane">${DOT.send}</div><p>Press Enter to send the answers</p></div>`;
+  }
+  const st = state(q); const a = ans(q); const list = buttons(q);
+  const liveHeard = S.mic === 'on' && S.live ? heard(q, S.live) : -1;
+  const opts = list.length ? `<div class="opts">${list.map((b, i) => {
+      const on = st === 'answered' && a.via === 'button' && a.choice === i;
+      const hd = !on && (liveHeard === i || (st === 'answered' && a.via === 'voice' && a.choice === i));
+      return `<button class="opt ${on ? 'on' : ''} ${hd ? 'heard' : ''}" data-choice="${i}"><span class="n">${i + 1}</span>${esc(b.label)}</button>`;
+    }).join('')}</div>` : '';
+  const wd = q.withdraw ? `<button class="linkbtn ${st === 'withdrawn' ? 'on' : ''}" id="wd">${st === 'withdrawn' ? 'Restore question' : 'Withdraw question'} <span class="k">⌫</span></button>` : '';
+  let body;
+  if (S.mic === 'on') {
+    const words = S.live.split(' '); const last = words.pop();
+    body = `<div class="livetext">${S.live ? esc(words.join(' ')) + (words.length ? ' ' : '') + `<span class="volatile">${esc(last)}</span>` : '<span class="volatile">Listening…</span>'}<span class="caret"></span></div>
+`;
+  } else {
+    body = `<textarea placeholder="${list.length ? 'Say your answer, press a number or start typing' : 'Say your answer or start typing'}" ${st === 'withdrawn' ? 'disabled' : ''}>${esc(a ? a.text : '')}</textarea>`;
+  }
+  const mic = st === 'withdrawn' ? '' : `<button class="mic ${S.mic === 'on' ? 'on' : ''}" id="mic"><span class="bars"><i></i><i></i><i></i><i></i><i></i></span>${S.mic === 'on' ? 'Listening' : 'Microphone off'}</button>`;
+  const note = liveHeard >= 0 ? `<div class="heardnote">Sounds like “${esc(list[liveHeard].label)}”. Enter keeps what you said, ${liveHeard + 1} picks the option</div>` : '';
+  return `<div class="stage ${st}">
+    <div class="qhead"><p class="prompt">${esc(q.prompt)}</p>${wd}</div>
+    ${q.context ? `<p class="context">${esc(q.context)}</p>` : ''}
+    ${opts}
+    <div class="answer ${S.typing ? 'typing' : ''} ${S.mic === 'on' ? 'live' : ''}">${body}<div class="abar">${note}${mic}</div></div>
+  </div>`;
+}
+
+function render() {
+  const c = document.getElementById('content');
+  if (S.phase === 'done') {
+    c.innerHTML = `<div class="unavailable">${DONE}<h3>Answers sent to the agent</h3><p>You can close the window.</p></div>`; return;
+  }
+  const q = cur();
+  const left = n() - decided();
+  const sendLabel = S.sending ? 'Sending…' : `Send ${decided()}/${n()}`;
+  c.innerHTML = `<div class="sidebar">${listHTML()}</div>
+    <div class="main">${stageHTML(q)}
+      <div class="footer"><div class="hints">${hintsHTML(q)}</div>
+        <button class="send ${left && q ? 'quiet' : ''}" id="send" ${S.sending ? 'disabled' : ''}>${sendLabel} <span class="k">⌘↩</span></button></div></div>`;
+  const ta = c.querySelector('.answer textarea');
+  if (ta) {
+    ta.addEventListener('mousedown', () => { if (!S.typing) { bump(); startTyping(); } });
+    ta.addEventListener('input', () => { S.answers[q.id] = { text: ta.value, choice: -1, via: 'typed' }; renderList(); });
+    if (S.typing) { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); }
+  }
+}
+// Delegated clicks so they survive partial re-renders.
+document.getElementById('content').addEventListener('mousedown', e => {
+  if (S.phase !== 'interview' || S.sending) return;
+  const row = e.target.closest('[data-i]');
+  if (row) { e.preventDefault(); bump(); go(Number(row.dataset.i)); return; }
+  const opt = e.target.closest('[data-choice]');
+  if (opt) { e.preventDefault(); bump(); choose(Number(opt.dataset.choice)); return; }
+  if (e.target.closest('#wd')) { e.preventDefault(); bump(); toggleWithdraw(); return; }
+  if (e.target.closest('#mic')) { e.preventDefault(); bump(); toggleMic(); return; }
+  if (e.target.closest('#send')) { e.preventDefault(); bump(); send(); }
+});
+
+// ---------- presets ----------
+const voice = ids => ids.forEach(id => { const q = QUESTIONS.find(x => x.id === id); S.answers[id] = { text: SPEECH[id], choice: heard(q, SPEECH[id]), via: 'voice' }; });
+const PRESETS = [
+  ['Start', () => { arrive(); }],
+  ['Speaking', () => { micOn(); }],
+  ['Option heard', () => { S.mic = 'on'; S.live = SPEECH['meeting-day']; }],
+  ['Typing', () => { voice(['meeting-day', 'reminder', 'format', 'release']); S.sel = 4;
+      S.answers.agenda = { text: 'The first stage deadlines', choice: -1, via: 'typed' }; S.typing = true; }],
+  ['Buttons', () => { voice(['meeting-day', 'reminder', 'format']); S.sel = 3; S.mic = 'on'; }],
+  ['Button chosen', () => { voice(['meeting-day', 'reminder', 'format']); S.answers.release = { text: 'Shift by 2 days', choice: 2, via: 'button' }; S.sel = 3; }],
+  ['Question withdrawn', () => { voice(['meeting-day', 'reminder', 'format']); S.withdrawn.release = true; S.sel = 3; }],
+  ['Pause', () => { voice(['meeting-day']); S.sel = 1; }],
+  ['Send: all answered', () => { voice(QUESTIONS.map(q => q.id)); S.withdrawn.guests = true; S.sel = n(); }],
+  ['Send: some open', () => { voice(['meeting-day', 'reminder', 'release']); S.sel = n(); }],
+  ['Sent', () => { S.phase = 'done'; }],
+];
+const presetsEl = document.getElementById('presets');
+PRESETS.forEach(([name, fn]) => {
+  const b = document.createElement('button'); b.textContent = name;
+  b.addEventListener('click', () => {
+    stopTimers(); S = fresh(); actions = -1; bump();
+    const keep = autoMic; if (name === 'Pause') autoMic = false; fn(); autoMic = keep;
+    presetsEl.querySelectorAll('button').forEach(x => x.classList.toggle('on', x === b));
+    b.blur(); render();
+  });
+  presetsEl.appendChild(b);
+});
+const micEl = document.getElementById('automic');
+function setAuto(v) { autoMic = v; micEl.querySelectorAll('button').forEach(b => b.classList.toggle('on', (b.dataset.v === '1') === v)); }
+micEl.querySelectorAll('button').forEach(b => b.addEventListener('click', () => { setAuto(b.dataset.v === '1'); b.blur(); }));
+const themeEl = document.getElementById('theme');
+function setTheme(t) { document.documentElement.dataset.theme = t; themeEl.querySelectorAll('button').forEach(b => b.classList.toggle('on', b.dataset.theme === t)); }
+themeEl.querySelectorAll('button').forEach(b => b.addEventListener('click', () => { setTheme(b.dataset.theme); b.blur(); }));
+
+// Deep link: #state=<preset index>&theme=dark&mic=0
+const hash = new URLSearchParams(location.hash.slice(1));
+setTheme(hash.get('theme') || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
+setAuto(hash.get('mic') !== '0');
+const pbtns = [...presetsEl.querySelectorAll('button')];
+(pbtns[Number(hash.get('state')) || 0] || pbtns[0]).click();
+</script>
+</body>
+</html>
