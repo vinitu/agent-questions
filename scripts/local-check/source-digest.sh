@@ -1,8 +1,11 @@
 #!/bin/bash
-# Prints the source digest of a commit: a SHA-256 over every file entry
-# (mode, object id, path) of the commit's tree, leaving out the local check
-# record itself. Adding .ci/local-check.json to a commit therefore does not
-# change the digest it records. Runs on macOS (bash 3.2) and on Linux.
+# Prints the source digest of a commit: "sha256:" and a SHA-256 over every file
+# entry ("<mode> <type> <id>\t<path>\n") of the commit's tree in git order,
+# leaving out the local check record. Adding .ci/local-check.json to a commit
+# does not change the digest it records.
+#
+# The same digest is computed in .github/workflows/workflow-verify-local-check.yml;
+# change both together. Runs with macOS /bin/bash 3.2 and on Linux.
 set -euo pipefail
 
 record=".ci/local-check.json"
@@ -21,7 +24,6 @@ git rev-parse --verify --quiet "${rev}^{commit}" >/dev/null || {
   exit 2
 }
 
-# -z keeps paths unquoted; each entry is "<mode> <type> <id>\t<path>".
 digest=$(git ls-tree -r -z --full-tree "$rev" | while IFS= read -r -d '' entry; do
   path="${entry#*$'\t'}"
   [ "$path" = "$record" ] && continue
