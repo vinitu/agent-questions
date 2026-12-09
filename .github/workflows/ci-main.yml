@@ -34,17 +34,10 @@ jobs:
   check:
     name: Local check record
     if: ${{ github.ref == 'refs/heads/dev' }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      # The build and tests run on the developer's Mac (make local-check), which
-      # records the source digest it tested in .ci/local-check.json. Here only
-      # that record is checked against the sources, so no macOS runner is used.
-      - name: Verify .ci/local-check.json
-        run: scripts/verify-local-check.sh HEAD
+    # The build and tests run on the developer's Mac (make local-check), which
+    # records the source digest it tested in .ci/local-check.json. The shared
+    # workflow only checks that record against the sources, on ubuntu-latest.
+    uses: vinitu/github-workflows/.github/workflows/workflow-verify-local-check.yml@v1.2.0
 
   determine_version:
     name: Detect version bump

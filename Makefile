@@ -104,14 +104,15 @@ check: app test test-local-check
 	codesign --verify --strict --verbose=2 "$(APP_BUNDLE)"
 
 # The checks run here, on a Mac; CI only verifies the record (see README).
+# Shared scripts from vinitu/github-workflows local-check/ (v1.2.0).
 local-check:
-	scripts/local-check.sh
+	scripts/local-check/local-check.sh make check
 
 verify-local-check:
-	scripts/verify-local-check.sh HEAD
+	scripts/local-check/verify-local-check.sh HEAD
 
 test-local-check:
-	scripts/local-check-test.sh
+	scripts/local-check/local-check-test.sh
 
 review-config:
 	@$(REVMUX) config

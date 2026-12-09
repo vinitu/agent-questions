@@ -2,12 +2,11 @@
   "schema": 1,
   "result": "pass",
   "command": "make check",
-  "source_digest": "sha256:5fee2715cdaffd9020c85458898ced12dcd71a1345145122302e859e2aa49228",
-  "tested_commit": "72143fc8b5f2c77b35fb68be668fa146f3a19048",
-  "checked_at": "2026-12-09T16:26:19Z",
-  "duration_seconds": 190,
-  "macos": "27.2.1",
+  "source_digest": "sha256:717df2774c5b858d149d422af2b55557c97dbf9758adf263f37df914ffcd0c1c",
+  "tested_commit": "c7596a7122020789563e4681d252a2f55a8fa493",
+  "checked_at": "2026-12-09T16:38:49Z",
+  "duration_seconds": 151,
+  "os": "macOS 27.2.1",
   "arch": "arm64",
-  "swift": "6.4.2",
-  "log_sha256": "ce64032b8642ae656776e6248e01a31752041a97ec05536ed6b58003e551c83d"
+  "log_sha256": "23bfaf32ae5e3c16752b89f4c54aabb35a1165f7ba094d04dc3b1f80dec414ea"
 }
