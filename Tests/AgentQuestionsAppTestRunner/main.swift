@@ -66,6 +66,9 @@ final class FakeKeyboard: KeyboardRouting {
     var onEscape: (() -> Void)?
     var onDigit: ((Int) -> Void)?
     var onWithdraw: (() -> Void)?
+    var buttonCount: (() -> Int)?
+    var isAwaitingEditor: (() -> Bool)?
+    var onErasePending: (() -> Void)?
     var onType: ((String) -> Void)?
     var isEditing: (() -> Bool)?
     var installCount = 0
@@ -140,7 +143,7 @@ final class AppFixture {
 
     func cleanup() {
         keyboard.remove()
-        store.appLock(input.sessionID).releaseIfMine()
+        model.closeWithoutSubmitting()
         try? FileManager.default.removeItem(at: temp)
     }
 }
@@ -164,7 +167,9 @@ func testPrepareFailuresAndCompletedSession() throws {
 
     let heldFixture = try AppFixture(prepare: false)
     defer { heldFixture.cleanup() }
-    try heldFixture.store.appLock(heldFixture.input.sessionID).acquire()
+    let holder = heldFixture.store.appLock(heldFixture.input.sessionID)
+    try holder.acquire()
+    defer { holder.releaseIfMine() }
     heldFixture.model.prepare(sessionID: heldFixture.input.sessionID)
     Harness.check(heldFixture.model.phase != .interviewing
         && heldFixture.keyboard.installCount == 0
@@ -188,7 +193,7 @@ func testPrepareFailuresAndCompletedSession() throws {
     enum SyntheticWriteFailure: Error { case expected }
     var operationSawOwnedLock = false
     do {
-        try withSessionAppLock(store: lockFixture.store, sessionID: lockFixture.input.sessionID) {
+        _ = try withSessionAppLock(store: lockFixture.store, sessionID: lockFixture.input.sessionID) {
             operationSawOwnedLock = lockFixture.store.appLock(lockFixture.input.sessionID).liveHolder()
                 == ProcessInfo.processInfo.processIdentifier
             throw SyntheticWriteFailure.expected
@@ -302,7 +307,7 @@ func runAsync<T: Sendable>(_ body: @escaping @Sendable () async -> T) -> T {
 }
 
 func testWithTimeoutOrDefault() throws {
-    Harness.check(try runAsync { await withTimeoutOrDefault(seconds: 2, default: 0) { 42 } } == 42,
+    Harness.check(runAsync { await withTimeoutOrDefault(seconds: 2, default: 0) { 42 } } == 42,
                   "a fast operation returns its own value")
     let timedOut = runAsync {
         await withTimeoutOrDefault(seconds: 0.05, default: 7) { () -> Int in
@@ -394,18 +399,6 @@ func testAudioConvertersPassthroughAndResample() {
     Harness.check(abs(resampled.format.sampleRate - 32_000) < 0.5
         && resampled.format.commonFormat == .pcmFormatFloat32,
                   "the resampled output carries the target float32 format")
-}
-
-func testSpeechDebugLogAppends() {
-    let logPath = "/tmp/vq-speech-debug.log"
-    let before = (try? FileManager.default.contents(atPath: logPath))?.count ?? 0
-    let marker = "test marker \(UUID().uuidString)"
-    speechDebugLog.line(marker)
-    let after = (try? FileManager.default.contents(atPath: logPath))?.count ?? 0
-    Harness.check(after > before, "the debug log grew after a line")
-    let contents = String(data: (try? FileManager.default.contents(atPath: logPath)) ?? Data(), encoding: .utf8) ?? ""
-    Harness.check(contents.hasSuffix("\n"), "each debug line is newline-terminated")
-    Harness.check(contents.contains(marker), "the marker reached the log")
 }
 
 @MainActor

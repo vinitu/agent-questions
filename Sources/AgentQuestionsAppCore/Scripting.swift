@@ -11,14 +11,14 @@ package final class InterviewScriptingRegistry {
 }
 
 package func executeScriptAction(
-    action: @MainActor (SessionViewModel) -> Void
+    action: @MainActor (SessionViewModel) -> Bool
 ) -> String? {
     // AppKit evaluates application script commands on the main thread.
     MainActor.assumeIsolated {
         guard let model = InterviewScriptingRegistry.shared.model else {
             return "No active Agent Questions interview."
         }
-        action(model)
+        guard model.canAct, action(model) else { return "Action unavailable or the answer could not be saved." }
         return nil
     }
 }
@@ -88,7 +88,12 @@ extension NSApplication {
 @objc(AQMoveUpCommand)
 final class MoveUpScriptCommand: NSScriptCommand {
     override func performDefaultImplementation() -> Any? {
-        reportScriptError(executeScriptAction { $0.moveUp() }, command: self)
+        reportScriptError(executeScriptAction { model in
+            let index = model.activeIndex
+            let selected = model.isSubmissionSelected
+            model.moveUp()
+            return model.activeIndex != index || model.isSubmissionSelected != selected
+        }, command: self)
         return nil
     }
 }
@@ -96,7 +101,12 @@ final class MoveUpScriptCommand: NSScriptCommand {
 @objc(AQMoveDownCommand)
 final class MoveDownScriptCommand: NSScriptCommand {
     override func performDefaultImplementation() -> Any? {
-        reportScriptError(executeScriptAction { $0.moveDown() }, command: self)
+        reportScriptError(executeScriptAction { model in
+            let index = model.activeIndex
+            let selected = model.isSubmissionSelected
+            model.moveDown()
+            return model.activeIndex != index || model.isSubmissionSelected != selected
+        }, command: self)
         return nil
     }
 }
@@ -104,7 +114,12 @@ final class MoveDownScriptCommand: NSScriptCommand {
 @objc(AQToggleRecordingCommand)
 final class ToggleRecordingScriptCommand: NSScriptCommand {
     override func performDefaultImplementation() -> Any? {
-        reportScriptError(executeScriptAction { $0.handleSpace() }, command: self)
+        reportScriptError(executeScriptAction { model in
+            let phase = model.speech?.phase
+            let stage = model.stage
+            model.handleSpace()
+            return model.speech?.phase != phase || model.stage != stage
+        }, command: self)
         return nil
     }
 }
@@ -125,7 +140,12 @@ final class TypeAnswerScriptCommand: NSScriptCommand {
 @objc(AQNextQuestionCommand)
 final class NextQuestionScriptCommand: NSScriptCommand {
     override func performDefaultImplementation() -> Any? {
-        reportScriptError(executeScriptAction { $0.handleEnter() }, command: self)
+        reportScriptError(executeScriptAction { model in
+            let index = model.activeIndex
+            let selected = model.isSubmissionSelected
+            model.handleEnter()
+            return model.activeIndex != index || model.isSubmissionSelected != selected || model.stage == .sending || model.phase != .interviewing
+        }, command: self)
         return nil
     }
 }
@@ -138,7 +158,12 @@ final class ChooseOptionScriptCommand: NSScriptCommand {
             scriptErrorString = "choose option requires a button number."
             return nil
         }
-        reportScriptError(executeScriptAction { $0.chooseButton(at: number - 1) }, command: self)
+        reportScriptError(executeScriptAction { model in
+            guard number > 0, number <= model.currentButtons.count else { return false }
+            let index = model.activeIndex
+            model.chooseButton(at: number - 1)
+            return model.activeIndex != index || model.isSubmissionSelected
+        }, command: self)
         return nil
     }
 }
@@ -146,7 +171,11 @@ final class ChooseOptionScriptCommand: NSScriptCommand {
 @objc(AQWithdrawQuestionCommand)
 final class WithdrawQuestionScriptCommand: NSScriptCommand {
     override func performDefaultImplementation() -> Any? {
-        reportScriptError(executeScriptAction { $0.toggleWithdraw() }, command: self)
+        reportScriptError(executeScriptAction { model in
+            let progress = model.progress
+            model.toggleWithdraw()
+            return model.progress != progress
+        }, command: self)
         return nil
     }
 }
@@ -154,7 +183,10 @@ final class WithdrawQuestionScriptCommand: NSScriptCommand {
 @objc(AQSubmitAnswersCommand)
 final class SubmitAnswersScriptCommand: NSScriptCommand {
     override func performDefaultImplementation() -> Any? {
-        reportScriptError(executeScriptAction { $0.requestCommit() }, command: self)
+        reportScriptError(executeScriptAction { model in
+            model.requestCommit()
+            return model.stage == .sending || model.phase != .interviewing
+        }, command: self)
         return nil
     }
 }

@@ -274,6 +274,9 @@ public func validateSessionResult(
                 detail: "the result item for '\(question.id)' carries "
                     + "the question id '\(item.question.id)'")
         }
+        guard item.question == question else {
+            throw SessionError.resultShapeMismatch(detail: "source question '\(question.id)' changed")
+        }
         if item.answerState == .answered {
             guard let text = item.answerText,
                   !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty

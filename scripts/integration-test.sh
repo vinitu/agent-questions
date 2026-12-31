@@ -55,6 +55,9 @@ cat > "$STUB_APP/Contents/Info.plist" <<'PLIST'
 PLIST
 cat > "$WORK/stubmain.swift" <<'SWIFT'
 import Foundation
+import AppKit
+_ = NSApplication.shared.setActivationPolicy(.prohibited)
+NSApplication.shared.finishLaunching()
 
 let args = CommandLine.arguments
 if !args.contains("--session") {
@@ -105,7 +108,7 @@ record["state"] = "complete"
 record["result_status"] = "partial"
 record["updated_at_unix"] = Date().timeIntervalSince1970
 let recordData = try! JSONSerialization.data(withJSONObject: record, options: [.prettyPrinted])
-try! recordData.write(to: recordURL)
+try! recordData.write(to: recordURL, options: .atomic)
 if questions.contains(where: { ($0["source_ref"] as? String) == "integration/delayed-exit" }) {
     let workDirectory = Bundle.main.bundleURL.deletingLastPathComponent()
     let marker = workDirectory.appendingPathComponent("delayed-app.pid")
@@ -140,6 +143,11 @@ SID="$(python3 -c "import json; print(json.load(open('$WORK/questions.json'))['s
 run_expect 66 "status unknown session" "$CLI" status 00000000-0000-0000-0000-000000000000
 run_expect 64 "status malformed id" "$CLI" status not-a-uuid
 run_expect 64 "resume rejects an invalid timeout" "$CLI" resume "$SID" --timeout nope
+for invalid in inf nan 1e99 -1 0; do
+    run_expect 64 "run rejects timeout $invalid" "$CLI" run --input "$WORK/questions.json" --output "$OUT/no.json" --timeout "$invalid"
+    run_expect 64 "resume rejects timeout $invalid" "$CLI" resume "$SID" --timeout "$invalid"
+done
+run_expect 74 "destination parent is a file" "$CLI" run --input "$WORK/questions.json" --output "$WORK/questions.json/out.json"
 run_expect 66 "run missing input" "$CLI" run --input "$WORK/nope.json" --output "$OUT/a.json"
 
 printf '{"schema_version":9}' > "$WORK/bad.json"
@@ -211,8 +219,34 @@ echo "ok back-to-back run waits for app termination"
 run_expect 73 "repeat run refused" "$CLI" run --input "$WORK/questions.json" --output "$OUT/x.json"
 run_expect 73 "resume with existing output refused" "$CLI" resume "$SID"
 
+"$CLI" status "$SID" | python3 -c 'import json,sys; assert json.load(sys.stdin)["output_ready"] is True'
 rm "$OUT/final.json"
-run_expect 0 "resume re-exports committed result" "$CLI" resume "$SID"
+"$CLI" status "$SID" | python3 -c 'import json,sys; assert json.load(sys.stdin)["output_ready"] is False'
+echo "ok status distinguishes submission from delivery"
+cp "$STORE/$SID/session.json" "$WORK/original-record"
+python3 - "$STORE/$SID/session.json" "$SID_NEXT" <<'PYEOF'
+import json, sys, pathlib
+p = pathlib.Path(sys.argv[1])
+d = json.loads(p.read_text())
+d["session_id"] = sys.argv[2]
+p.write_text(json.dumps(d))
+PYEOF
+run_expect 70 "resume rejects a record from another complete session" "$CLI" resume "$SID"
+[ ! -e "$OUT/final.json" ] || exit 1
+python3 - "$WORK/original-record" "$STORE/$SID/session.json" "$WORK/blocked/result.json" <<'PYEOF'
+import json, sys, pathlib
+d = json.loads(pathlib.Path(sys.argv[1]).read_text())
+d["output_path"] = sys.argv[3]
+pathlib.Path(sys.argv[2]).write_text(json.dumps(d))
+PYEOF
+touch "$WORK/blocked"
+run_expect 74 "resume rejects a file as destination parent" "$CLI" resume "$SID"
+rm "$WORK/blocked"
+mkdir -m 500 "$WORK/blocked"
+run_expect 74 "resume handles a read-only destination" "$CLI" resume "$SID"
+chmod 700 "$WORK/blocked"
+cp "$WORK/original-record" "$STORE/$SID/session.json"
+run_expect 0 "resume re-exports committed result" "$CLI" resume "$SID" --timeout 0.75
 [ -f "$OUT/final.json" ] || { echo "FAIL resume exported nothing" >&2; exit 1; }
 echo "ok resume re-export wrote the file"
 
@@ -255,20 +289,28 @@ p.write_text(p.read_text().replace("com.example.agentquestions.integration", "co
 PYEOF
 cat > "$WORK/slowmain.swift" <<'SWIFT'
 import Foundation
+import AppKit
+_ = NSApplication.shared.setActivationPolicy(.prohibited)
+NSApplication.shared.finishLaunching()
 let args = CommandLine.arguments
 let i = args.firstIndex(of: "--session")! + 1
 let id = args[i]
 let base = ProcessInfo.processInfo.environment["AGENT_QUESTIONS_STORE_DIR"]!
+let fd = open(base + "/" + id + "/app.lock.guard", O_CREAT | O_RDWR, 0o600)
+precondition(fd >= 0 && flock(fd, LOCK_EX | LOCK_NB) == 0)
 try! Data("\(ProcessInfo.processInfo.processIdentifier)\n".utf8)
     .write(to: URL(fileURLWithPath: base + "/" + id + "/app.lock"))
 let directory = URL(fileURLWithPath: base + "/" + id)
+// The CLI must wait for readiness before starting its timeout.
+Thread.sleep(forTimeInterval: 2)
+try! Data("\(getpid())\n".utf8).write(to: directory.appendingPathComponent("app.lock.ready"))
 try! Data("\(ProcessInfo.processInfo.processIdentifier)\n".utf8)
     .write(to: directory.appendingPathComponent("test-app.pid"))
 Thread.sleep(forTimeInterval: 120)
 SWIFT
 swiftc -suppress-warnings -o "$SLOW_APP" "$WORK/slowmain.swift"
 
-run_expect 75 "run timeout" env AGENT_QUESTIONS_APP_BUNDLE="$SLOW_APP_BUNDLE" "$CLI" run --input "$WORK/q2.json" --output "$OUT/slow.json" --timeout 2
+run_expect 75 "run timeout" env AGENT_QUESTIONS_APP_BUNDLE="$SLOW_APP_BUNDLE" "$CLI" run --input "$WORK/q2.json" --output "$OUT/slow.json" --timeout 1.5
 run_expect 0 "status after timeout exists" "$CLI" status "$SID2"
 STATE="$(AGENT_QUESTIONS_STORE_DIR="$STORE" "$CLI" status "$SID2" | python3 -c "import sys,json; print(json.load(sys.stdin)['state'])")"
 if [ "$STATE" != "drafting" ]; then echo "FAIL state after timeout: $STATE" >&2; exit 1; fi
@@ -299,7 +341,26 @@ BG_PID=""
 RC="${RC:-0}"
 if [ "$RC" != "130" ]; then echo "FAIL cancel: expected 130, got $RC" >&2; exit 1; fi
 echo "ok launcher cancel leaves the session resumable"
-kill "$(cat "$STORE/$SID2/test-app.pid")" 2>/dev/null || true
+run_expect 73 "another interview is busy" "$CLI" run --input "$WORK/stale.json" --output "$OUT/busy.json"
+"$CLI" resume "$SID2" --timeout 60 >"$WORK/resume-close.log" 2>&1 &
+BG_PID=$!
+for _ in $(seq 1 50); do
+    [ -f "$STORE/$SID2/wait.lock" ] && break
+    sleep 0.1
+done
+[ "$(cat "$STORE/$SID2/wait.lock")" = "$BG_PID" ] || exit 1
+sleep 0.3
+kill "$APP_PID"
+for _ in $(seq 1 50); do
+    kill -0 "$BG_PID" 2>/dev/null || break
+    sleep 0.1
+done
+if kill -0 "$BG_PID" 2>/dev/null; then echo "FAIL waiter stuck after close"; exit 1; fi
+RC=0
+wait "$BG_PID" || RC=$?
+BG_PID=""
+[ "$RC" = 75 ] && [ ! -e "$STORE/$SID2/wait.lock" ] || { echo "FAIL close exit $RC"; exit 1; }
+echo "ok closing the interview promptly releases the waiting CLI"
 STATE="$(AGENT_QUESTIONS_STORE_DIR="$STORE" "$CLI" status "$SID2" | python3 -c "import sys,json; print(json.load(sys.stdin)['state'])")"
 if [ "$STATE" != "waiting" ]; then echo "FAIL state after cancel: $STATE" >&2; exit 1; fi
 echo "ok cancelled session still resumable"
@@ -345,6 +406,9 @@ p.write_text(p.read_text().replace("com.example.agentquestions.integration", "co
 PYEOF
 cat > "$WORK/attachmain.swift" <<'SWIFT'
 import Foundation
+import AppKit
+_ = NSApplication.shared.setActivationPolicy(.prohibited)
+NSApplication.shared.finishLaunching()
 let marker = Bundle.main.bundleURL.deletingLastPathComponent()
     .appendingPathComponent("attach-app.pid")
 try! Data("\(ProcessInfo.processInfo.processIdentifier)\n".utf8).write(to: marker)
@@ -376,6 +440,7 @@ if [ ! -f "$WORK/attach-app.pid" ] \
     cat "$WORK/attach-cancel.log" >&2
     exit 1
 fi
+run_expect 73 "parallel launch while the first app prepares" "$CLI" run --input "$WORK/stale.json" --output "$OUT/second.json"
 kill -TERM "$BG_PID"
 RC=0
 wait "$BG_PID" 2>/dev/null || RC=$?

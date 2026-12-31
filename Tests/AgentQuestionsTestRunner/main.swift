@@ -339,6 +339,15 @@ func testResultBinding() throws {
         } catch { Harness.check(true, "") }
     }
 
+    result.items[0].question.sourceRef = "other-source"
+    expectFailure("changed source reference with the same question ID")
+    result.items[0].question = answered.question
+    result.items[0].question.prompt = "Another question"
+    expectFailure("changed prompt with the same ID")
+    result.items[0].question = answered.question
+    result.items[0].question.withdraw = true
+    expectFailure("changed withdrawal permission with the same ID")
+    result.items = [answered, skipped]
     result.schemaVersion = 2
     expectFailure("stale schema")
     result.schemaVersion = 1
@@ -465,7 +474,7 @@ func testStoreLifecycle() throws {
     let good = SessionResult(
         schemaVersion: 1, sessionID: sessionID, status: .partial,
         items: [
-            ResultItem(question: makeQuestion(), answerState: .answered, answerText: "Answer one"),
+            ResultItem(question: input.questions[0], answerState: .answered, answerText: "Answer one"),
             ResultItem(question: makeQuestion(id: "q2"), answerState: .unanswered, answerText: nil),
         ])
     try store.commitResult(good)
@@ -821,6 +830,8 @@ let tests: [() throws -> Void] = [
     testStoreLifecycle,
     testLegacySubmittedResultExport,
     testLocks,
+    testConcurrentSessionWriters,
+    testPublicationAndDelivery,
     testTranscriptCleaner,
     testTranscriptCleanerMore,
     testDeviceResolution,

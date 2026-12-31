@@ -69,7 +69,7 @@ Write them as a JSON list to a file, for example `questions.json`:
 python3 "<skill folder>/scripts/vq_batch.py" prepare questions.json
 ```
 
-It checks the list, creates a private temporary directory (mode 700) outside every repository and synced folder, writes `input.json` with a fresh `session_id`, and prints one JSON line with `dir`, `session_id`, `input` and `output`. Keep these values in the current task. Use a fresh batch and directory for every interview.
+It checks the list, creates a private temporary directory (mode 700) outside every repository and synced folder, writes `input.json` with a fresh `session_id`, and prints one JSON line with `dir`, `session_id`, `input` and `output`. Keep these values in the current task. Use a fresh batch and directory for every interview. If you supply `--dir`, choose a path that does not exist. Limits are measured in UTF-8 bytes. The entire input may contain 512,000 bytes, a title 200, each prompt and context 10,000, each question ID, source reference or button label 2,000 and each choice ID 500.
 
 ## Step 3. Open the interview and wait
 
@@ -80,9 +80,9 @@ agent-questions run --input "$dir/input.json" --output "$dir/answers.json" --tim
 The command opens the window and **blocks until the user sends the batch**. Do not run it in a foreground call that your tool may cut off:
 
 - In Claude Code, run it with the Bash tool's `run_in_background` and wait for the completion notice. Do not poll in a loop.
-- In Codex or any agent without background tasks, start it detached (`nohup agent-questions run ... > "$dir/run.log" 2>&1 &`) and check about once a minute with `agent-questions status "$session_id"`. `drafting` means the user is still answering; `submitted` or `partial` means the result is written.
+- In Codex or any agent without background tasks, start it detached (`nohup agent-questions run ... > "$dir/run.log" 2>&1 &`) and check about once a minute with `agent-questions status "$session_id"`. `drafting` means the user is still answering. `submitted` and `partial` mean the app committed a result. Wait for `output_ready` to be true before reading the output. If the waiter exited before delivery, resume the same ID. Preserve an existing mismatched file and report it to the user.
 
-Then tell the user once, in Russian, that the window is open and how it works: the microphone opens by itself on each new question without answer buttons and shows the text while they speak (on a question with buttons, a number answers and Space opens the microphone); Enter keeps the answer and goes to the next question; Space pauses or reopens the microphone; 1…6 press an answer button; any letter starts typing; Backspace withdraws a question when it allows it; Esc drops a recording; ⌘Enter sends from anywhere. The window text is in English. The last row, «Send», shows no review list: Enter there sends the batch. Questions without an answer are sent as unanswered. Do not repeat the questions in chat, and never answer for the user.
+Then tell the user once, in Russian, that the window is open and how it works: the microphone opens by itself on each new question without answer buttons and shows the text while they speak (on a question with buttons, a number answers and Space opens the microphone); Enter keeps the answer and goes to the next question; Space pauses or reopens the microphone; 1…6 press an answer button; any letter starts typing; Backspace withdraws a question when it allows it; Esc drops a recording; ⌘Enter sends from anywhere. The window text is in English. The last row, «Send», lists unanswered questions. Enter there sends the batch. A failed recording needs a retry, an edit or explicit confirmation with Enter on that question. Questions without an answer are sent as unanswered. Do not repeat the questions in chat, and never answer for the user.
 
 If the wait was interrupted (your tool timed out, the agent session restarted, exit `75` or `130`), nothing is lost: the draft stays. Never start a replacement batch. Inspect and resume the same session:
 
@@ -95,7 +95,7 @@ agent-questions resume "$session_id"
 
 ## Step 4. Read and check the result
 
-When `run` or `resume` exits `0`, read the result through the helper:
+When `run` or `resume` exits `0`, or `status` confirms `output_ready`, read the result through the helper:
 
 ```bash
 python3 "<skill folder>/scripts/vq_batch.py" summarize "$dir"
@@ -132,7 +132,7 @@ When you are done, you may delete your temporary directory `dir` (it holds only 
 | `69` | The app is missing or did not start | Tell the user to run `make check && make install` |
 | `73` | The output or session already exists, or another interview holds it | Use `status` and `resume`, never a new batch |
 | `74`, `70` | Write failure, internal error | Report it with the exit code |
-| `75` | The wait timed out (interrupted wait) | `resume`; the draft is kept |
+| `75` | The window closed or the wait timed out | `resume`; the draft is kept |
 | `130` | The wait was cancelled | `resume` if the user still wants to answer |
 
 If speech does not work (no microphone permission, no Russian dictation assets), the user can still type answers or press answer buttons. Tell them what the window said; do not work around it.

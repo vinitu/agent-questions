@@ -12,7 +12,7 @@ import AgentQuestionsCore
 // 70  EX_SOFTWARE     unexpected internal error
 // 73  EX_CANTCREAT    session exists, another writer holds it, or output exists
 // 74  EX_IOERR        a write failed
-// 75  EX_TEMPFAIL     the wait timed out; the session stays resumable
+// 75  EX_TEMPFAIL     the window closed or the wait timed out
 // 130 cancelled by signal; the session stays resumable
 
 let defaultTimeoutSeconds = 3600.0
@@ -38,7 +38,7 @@ Exit codes:
   0 success; 64 bad arguments; 65 invalid input; 66 unknown session or missing
   input file; 69 app missing or failed to launch; 70 internal error;
   73 session or output already exists, or another writer holds the session;
-  74 write failure; 75 wait timed out; 130 cancelled by signal.
+  74 write failure; 75 window closed or wait timed out; 130 cancelled by signal.
 
 A cancelled or timed-out wait leaves the session and its draft resumable.
 The output file is written exactly once, only after explicit submission.
@@ -70,7 +70,7 @@ func parseID(_ raw: String?, for command: String) -> UUID {
 
 func parseTimeout(_ raw: String?) -> Double {
     guard let raw else { return defaultTimeoutSeconds }
-    guard let seconds = Double(raw), seconds > 0 else {
+    guard let seconds = Double(raw), seconds.isFinite, seconds > 0, seconds < Double(Int.max) else {
         exitWithUsage("--timeout must be a positive number of seconds, got '\(raw)'.")
     }
     return seconds
@@ -138,7 +138,7 @@ enum WaitOutcome {
 /// countdown expires. The session and its draft survive every non-success exit.
 func waitForSession(_ id: UUID, store: SessionStore, timeout: Double) -> WaitResult {
     installSignalHandlers()
-    let deadline = Date().addingTimeInterval(timeout)
+    let start = Date()
 
     while true {
         if cancelRequested != 0 { return .cancelled }
@@ -158,13 +158,21 @@ func waitForSession(_ id: UUID, store: SessionStore, timeout: Double) -> WaitRes
         } catch {
             exitWithFailure(.internalError(error))
         }
-        if Date() >= deadline { return .timedOut }
+        if store.appLock(id).readyHolder() == nil {
+            // The app may have submitted between the first read and unlock.
+            if let latest = try? store.loadRecord(id), latest.state == .complete {
+                return .completed(latest)
+            }
+            return .closed
+        }
+        if Date().timeIntervalSince(start) >= timeout { return .timedOut }
         usleep(500_000)
     }
 }
 
 enum WaitResult {
     case completed(SessionRecord)
+    case closed
     case cancelled
     case timedOut
 }
@@ -210,7 +218,7 @@ func exitWithFailure(_ failure: Failure) -> Never {
         message = "Session '\(id)' is already held by the process \(pid)."
     case .writeFailure:
         code = EX_IOERR
-        message = "Writing or reading the session store failed."
+        message = "Session or output I/O failed. Check the destination and free space, then resume the saved session if present."
     case .appUnavailable(let detail):
         code = EX_UNAVAILABLE
         message = detail
@@ -276,14 +284,18 @@ func launchApp(for sessionID: UUID) async throws {
         throw SessionError.appNotInstalled(bundle.path)
     }
 
-    // One window: another app instance already serving any session wins.
+    // Serialize discovery and launch across different session IDs. After
+    // attach the app's own guard takes over, including while its draft loads.
     let store = SessionStore()
-    for summary in try store.listSummaries() {
-        let holder = store.appLock(summary.id).liveHolder()
-        if holder != nil, summary.state != .complete {
-            throw SessionError.appNotInstalled(
-                "interview window already open (session \(summary.id.uuidString.prefix(8)), pid \(holder!))")
-        }
+    let launch = SessionLock(fileURL: store.root.appendingPathComponent("launch.lock"))
+    try launch.acquire()
+    defer { launch.releaseIfMine() }
+    if try store.loadRecord(sessionID).state == .complete { return }
+    for id in try store.existingSessionIDs() {
+        guard let holder = store.appLock(id).liveHolder(),
+              (try? store.loadRecord(id).state) != .complete else { continue }
+        if id == sessionID, store.appLock(id).readyHolder() == holder { return }
+        throw SessionError.sessionBusy(id.uuidString, pid: holder)
     }
 
     guard let bundleIdentifier = Bundle(url: bundle)?.bundleIdentifier else {
@@ -312,9 +324,16 @@ func launchApp(for sessionID: UUID) async throws {
     }
 
     let configuration = NSWorkspace.OpenConfiguration()
+    // A terminating instance can remain registered with LaunchServices
+    // after its PID disappears. It cannot consume new launch arguments.
+    configuration.createsNewApplicationInstance = true
     configuration.arguments = ["--session", sessionID.uuidString]
     if let storeDirectory = ProcessInfo.processInfo.environment["AGENT_QUESTIONS_STORE_DIR"] {
-        configuration.environment = ["AGENT_QUESTIONS_STORE_DIR": storeDirectory]
+        var environment = ["AGENT_QUESTIONS_STORE_DIR": storeDirectory]
+        if ProcessInfo.processInfo.environment["AGENT_QUESTIONS_DISABLE_AUTO_LISTEN"] == "1" {
+            environment["AGENT_QUESTIONS_DISABLE_AUTO_LISTEN"] = "1"
+        }
+        configuration.environment = environment
     }
 
     let application: NSRunningApplication
@@ -331,7 +350,7 @@ func launchApp(for sessionID: UUID) async throws {
     let deadline = Date().addingTimeInterval(30)
     while Date() < deadline {
         if cancelRequested != 0 { return }
-        if store.appLock(sessionID).liveHolder() != nil {
+        if store.appLock(sessionID).readyHolder() == application.processIdentifier {
             return
         }
         if let record = try? store.loadRecord(sessionID), record.state == .complete {
@@ -366,20 +385,30 @@ func finishWaiting(_ waitResult: WaitResult, record: SessionRecord,
                    store: SessionStore, waitLock: SessionLock) -> Never {
     switch waitResult {
     case .completed(let completedRecord):
-        waitLock.releaseIfMine()
         let destination = URL(fileURLWithPath: completedRecord.outputPath)
         do {
             let result = try store.exportResult(of: completedRecord, to: destination)
+            waitLock.releaseIfMine()
             printCompletion(result)
             exit(0)
         } catch let error as SessionError {
+            waitLock.releaseIfMine()
             if case .outputExists(let path) = error {
                 exitWithFailure(.outputExists(path))
             }
+            if case .storeError = error { exitWithFailure(.writeFailure) }
+            exitWithFailure(.internalError(error))
+        } catch let error as ValidationError {
+            waitLock.releaseIfMine()
             exitWithFailure(.internalError(error))
         } catch {
-            exitWithFailure(.internalError(error))
+            waitLock.releaseIfMine()
+            exitWithFailure(.writeFailure)
         }
+    case .closed:
+        waitLock.releaseIfMine()
+        FileHandle.standardError.write(Data("Interview closed. Resume with: agent-questions resume \(record.sessionID.uuidString)\n".utf8))
+        exit(EX_TEMPFAIL)
     case .cancelled:
         waitLock.releaseIfMine()
         let text = """
@@ -416,6 +445,13 @@ func runCommand(_ arguments: [String]) async -> Never {
         exitWithFailure(.invalidInput(.malformedJSON(String(describing: error))))
     }
 
+    do {
+        try AtomicFile.ensureDirectory(outputURL.deletingLastPathComponent())
+        guard FileManager.default.isWritableFile(atPath: outputURL.deletingLastPathComponent().path) else {
+            exitWithFailure(.writeFailure)
+        }
+    } catch { exitWithFailure(.writeFailure) }
+
     let record: SessionRecord
     do {
         record = try store.createSession(
@@ -424,11 +460,13 @@ func runCommand(_ arguments: [String]) async -> Never {
         switch error {
         case .sessionAlreadyExists:
             exitWithFailure(.sessionExists(input.sessionID.uuidString))
+        case .storeError:
+            exitWithFailure(.writeFailure)
         default:
             exitWithFailure(.internalError(error))
         }
     } catch {
-        exitWithFailure(.internalError(error))
+        exitWithFailure(.writeFailure)
     }
 
     let waitLock = store.waitLock(input.sessionID)
@@ -452,6 +490,7 @@ func runCommand(_ arguments: [String]) async -> Never {
         }
         waitLock.releaseIfMine()
         store.removeWaitingSession(input.sessionID)
+        if case .sessionBusy(let name, let pid) = error { exitWithFailure(.busy(name, pid: pid)) }
         exitWithFailure(.appUnavailable(String(describing: error)))
     } catch {
         if cancelRequested != 0 {
@@ -466,7 +505,7 @@ func runCommand(_ arguments: [String]) async -> Never {
     }
 
     print("Session \(input.sessionID.uuidString) created for \(input.questions.count) "
-        + "questions; waiting for the app to submit (timeout \(Int(timeout))s).")
+        + "questions; waiting for the app to submit (timeout \(timeout)s).")
 
     finishWaiting(
         waitForSession(input.sessionID, store: store, timeout: timeout),
@@ -524,7 +563,7 @@ func resumeCommand(_ arguments: [String]) async -> Never {
     }
 
     installSignalHandlers()
-    if record.state != .complete, store.appLock(id).liveHolder() == nil {
+    if record.state != .complete, store.appLock(id).readyHolder() == nil {
         do {
             try await launchApp(for: id)
         } catch let error as SessionError {
@@ -532,6 +571,7 @@ func resumeCommand(_ arguments: [String]) async -> Never {
                 finishWaiting(.cancelled, record: record, store: store, waitLock: waitLock)
             }
             waitLock.releaseIfMine()
+            if case .sessionBusy(let name, let pid) = error { exitWithFailure(.busy(name, pid: pid)) }
             exitWithFailure(.appUnavailable(String(describing: error)))
         } catch {
             if cancelRequested != 0 {
@@ -546,7 +586,7 @@ func resumeCommand(_ arguments: [String]) async -> Never {
     }
 
     print("Waiting again for session \(id.uuidString) "
-        + "(destination \(record.outputPath), timeout \(Int(timeout))s).")
+        + "(destination \(record.outputPath), timeout \(timeout)s).")
     finishWaiting(
         waitForSession(id, store: store, timeout: timeout),
         record: record, store: store, waitLock: waitLock)
@@ -580,7 +620,7 @@ func statusCommand(_ arguments: [String]) -> Never {
     var pid: pid_t?
     if record.state == .complete {
         state = record.resultStatus?.rawValue ?? "submitted"
-    } else if let holder = store.appLock(id).liveHolder() {
+    } else if let holder = store.appLock(id).readyHolder() {
         state = "drafting"
         pid = holder
     } else {
@@ -592,6 +632,7 @@ func statusCommand(_ arguments: [String]) -> Never {
         "state": state,
         "result_status": record.resultStatus?.rawValue,
         "output_path": record.outputPath,
+        "output_ready": store.outputReady(record),
         "holder_pid": pid == nil ? nil : Int(pid!),
     ]
     guard let data = try? JSONSerialization.data(

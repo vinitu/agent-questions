@@ -10,7 +10,8 @@ import AgentQuestionsCore
 // button. All behavior lives in SessionViewModel; this view only renders it.
 
 struct RootView: View {
-    @State private var model: SessionViewModel?
+    @Binding var model: SessionViewModel?
+    @Environment(\.openWindow) private var openWindow
 
     var body: some View {
         Group {
@@ -37,14 +38,22 @@ struct RootView: View {
             }
         }
         .onAppear {
-            speechDebugLog.line("RootView appear")
             loadSessionFromLaunchArguments()
         }
         .onDisappear {
-            model?.closeWithoutSubmitting()
-            if InterviewScriptingRegistry.shared.model === model {
-                InterviewScriptingRegistry.shared.model = nil
+            guard let current = model else { return }
+            // Keep the draft in memory and reopen on a failed final write.
+            let detach = { (saved: Bool) in
+                guard saved else {
+                    openWindow(id: "main")
+                    return
+                }
+                if InterviewScriptingRegistry.shared.model === current {
+                    InterviewScriptingRegistry.shared.model = nil
+                }
+                if model === current { model = nil }
             }
+            if !current.closeWithoutSubmitting(onSaved: detach) { detach(true) }
         }
         .frame(minWidth: 820, minHeight: 540)
     }
@@ -61,7 +70,8 @@ struct RootView: View {
             NSApp.terminate(nil)
             return
         }
-        let prepared = SessionViewModel()
+        let quiet = ProcessInfo.processInfo.environment["AGENT_QUESTIONS_DISABLE_AUTO_LISTEN"] == "1"
+        let prepared = quiet ? SessionViewModel(autoListen: false) : SessionViewModel()
         prepared.prepare(sessionID: id)
         model = prepared
         InterviewScriptingRegistry.shared.model = prepared
@@ -86,14 +96,23 @@ private struct InterviewContentView: View {
                 .frame(minWidth: 260, idealWidth: 300, maxWidth: 380)
             VStack(spacing: 0) {
                 if model.isSubmissionSelected {
-                    sendPlaceholder
+                    ScrollView { sendPlaceholder }
+                        .scrollBounceBehavior(.basedOnSize)
                 } else if let question = model.currentQuestion {
-                    questionPane(question)
+                    GeometryReader { available in
+                        ScrollView {
+                            questionPane(question)
+                                .frame(minHeight: available.size.height, alignment: .top)
+                        }
+                        .scrollBounceBehavior(.basedOnSize)
+                        .id(question.id)
+                    }
                 }
                 Divider()
                 footer
             }
             .frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
+            .disabled(!model.canAct)
         }
     }
 
@@ -107,7 +126,8 @@ private struct InterviewContentView: View {
                         QuestionRow(
                             prompt: question.title ?? question.prompt,
                             progress: model.progress[question.id] ?? .unanswered,
-                            preview: preview(for: question),
+                            preview: model.reviewRequired.contains(question.id)
+                                ? "Check recording" : preview(for: question),
                             isLive: model.isListening(on: question),
                             isCurrent: !model.isSubmissionSelected && model.activeIndex == index)
                         .id(ListRowID.question(question.id))
@@ -214,6 +234,7 @@ private struct InterviewContentView: View {
                 .opacity(withdrawn ? 0.45 : 1)
             }
             answerCard(question, withdrawn: withdrawn, hasButtons: !buttons.isEmpty)
+                .frame(minHeight: buttons.isEmpty ? 180 : 128)
         }
         .padding(.horizontal, 28)
         .padding(.top, 22)
@@ -236,6 +257,8 @@ private struct InterviewContentView: View {
                         .frame(maxWidth: .infinity, alignment: .topLeading)
                         .textSelection(.disabled)
                 }
+                .contentShape(Rectangle())
+                .onTapGesture { model.enterEditing() }
             } else {
                 editor(withdrawn: withdrawn, hasButtons: hasButtons)
             }
@@ -279,11 +302,14 @@ private struct InterviewContentView: View {
         }
         .focused($editorFocused)
         .disabled(withdrawn)
-        .onChange(of: model.editorFocusRequest) { _, _ in
+        .onChange(of: model.editorFocusRequest, initial: true) { _, _ in
+            guard model.isEditing else { return }
+            let questionIDForFocus = model.currentQuestion?.id
             editorFocused = true
             // Put the cursor after the typed key, not at the start.
             DispatchQueue.main.async {
-                if let textView = NSApp.keyWindow?.firstResponder as? NSTextView {
+                if model.isEditing, model.currentQuestion?.id == questionIDForFocus,
+                   let textView = NSApp.keyWindow?.firstResponder as? NSTextView {
                     let end = (textView.string as NSString).length
                     textView.setSelectedRange(NSRange(location: end, length: 0))
                 }
@@ -315,12 +341,9 @@ private struct InterviewContentView: View {
                 .foregroundStyle(.tertiary)
             Text(InterviewText.sendPlaceholder)
                 .foregroundStyle(.secondary)
-            let open = model.questions.enumerated().filter { _, question in
-                let progress = model.progress[question.id] ?? .unanswered
-                return progress == .unanswered || progress == .skipped
-            }
+            let open = model.openQuestions
             if !open.isEmpty {
-                VStack(spacing: 4) {
+                LazyVStack(spacing: 4) {
                     Text(InterviewText.openListTitle)
                         .font(.callout)
                         .foregroundStyle(.secondary)
@@ -366,8 +389,8 @@ private struct InterviewContentView: View {
                 Text(model.statusText)
                     .foregroundStyle(model.statusIsError ? Color.red
                         : (model.stage == .recording ? Color.red : Color.primary))
-                    .lineLimit(1)
-                    .fixedSize()
+                    .lineLimit(model.statusIsError ? 3 : 1)
+                    .fixedSize(horizontal: !model.statusIsError, vertical: true)
             }
             ForEach(model.hints.prefix(count)) { hint in
                 HStack(spacing: 6) {

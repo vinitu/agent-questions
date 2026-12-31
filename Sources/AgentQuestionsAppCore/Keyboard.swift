@@ -17,6 +17,7 @@ package enum InterviewKeyboardAction: Equatable {
     case digit(Int)
     /// Backspace / Forward Delete outside the answer field.
     case withdraw
+    case erasePending
     /// A printable key outside the answer field: start typing with it.
     case type(String)
 }
@@ -74,7 +75,9 @@ package func interviewKeyboardAction(
     isAutoRepeat: Bool,
     isTextEditor: Bool,
     isEditing: Bool,
-    modifiers: KeyModifiers
+    modifiers: KeyModifiers,
+    buttonCount: Int = 6,
+    awaitingEditor: Bool = false
 ) -> InterviewKeyboardAction {
     let isReturn = keyCode == 36 || keyCode == 76
     let once: (InterviewKeyboardAction) -> InterviewKeyboardAction = {
@@ -85,6 +88,13 @@ package func interviewKeyboardAction(
     if isReturn, modifiers.command, !modifiers.control, !modifiers.option {
         return once(.submit)
     }
+    if awaitingEditor, !modifiers.isChord {
+        if keyCode == 51 || keyCode == 117 { return once(.erasePending) }
+        if isReturn && modifiers.shift { return once(.type("\n")) }
+        if isKeyDown, let text = interviewPrintableText(characters, allowSpace: true) {
+            return .type(text)
+        }
+    }
     if isTextEditor {
         if keyCode == 53 { return isKeyDown ? .escape : .forward }
         if isReturn, !modifiers.isChord, !modifiers.shift { return once(.enter) }
@@ -93,6 +103,7 @@ package func interviewKeyboardAction(
     if modifiers.isChord { return .forward }
     if isEditing {
         // Editing started but the field has no focus yet: keep the keys.
+        if keyCode == 51 { return once(.erasePending) }
         if keyCode == 53 { return isKeyDown ? .escape : .forward }
         if isReturn, !modifiers.shift { return once(.enter) }
         if isKeyDown, let text = interviewPrintableText(characters, allowSpace: true) {
@@ -118,7 +129,7 @@ package func interviewKeyboardAction(
     default:
         break
     }
-    if let digit = digitKeyCodes[keyCode], !modifiers.shift {
+    if let digit = digitKeyCodes[keyCode], digit <= buttonCount, !modifiers.shift {
         return isKeyDown ? once(.digit(digit)) : .forward
     }
     if isKeyDown, let text = interviewPrintableText(characters, allowSpace: false) {
@@ -138,6 +149,9 @@ package protocol KeyboardRouting: AnyObject {
     var onEscape: (() -> Void)? { get set }
     var onDigit: ((Int) -> Void)? { get set }
     var onWithdraw: (() -> Void)? { get set }
+    var buttonCount: (() -> Int)? { get set }
+    var isAwaitingEditor: (() -> Bool)? { get set }
+    var onErasePending: (() -> Void)? { get set }
     var onType: ((String) -> Void)? { get set }
     /// Whether the answer field owns the keys. When false, a merely focused
     /// editor still hands every key to the interview: macOS 26 may focus the
@@ -159,6 +173,9 @@ package final class KeyboardRouter: KeyboardRouting {
     package var onEscape: (() -> Void)?
     package var onDigit: ((Int) -> Void)?
     package var onWithdraw: (() -> Void)?
+    package var buttonCount: (() -> Int)?
+    package var isAwaitingEditor: (() -> Bool)?
+    package var onErasePending: (() -> Void)?
     package var onType: ((String) -> Void)?
     package var isEditing: (() -> Bool)?
 
@@ -168,8 +185,13 @@ package final class KeyboardRouter: KeyboardRouting {
         guard monitor == nil else { return }
         monitor = NSEvent.addLocalMonitorForEvents(
             matching: [.keyDown, .keyUp]) { [weak self] event in
-            self?.route(event) ?? event
+            Self.monitored(event, router: self, window: NSApp.keyWindow)
         }
+    }
+
+    static func monitored(_ event: NSEvent, router: KeyboardRouter?, window: NSWindow?) -> NSEvent? {
+        guard let router else { return event }
+        return router.route(event, window: window)
     }
 
     package func remove() {
@@ -179,10 +201,10 @@ package final class KeyboardRouter: KeyboardRouting {
         monitor = nil
     }
 
-    private func route(_ event: NSEvent) -> NSEvent? {
-        guard NSApp.keyWindow != nil else { return event }
+    private func route(_ event: NSEvent, window: NSWindow?) -> NSEvent? {
+        guard let window else { return event }
         let editing = isEditing?() ?? false
-        let inText = NSApp.keyWindow?.firstResponder is NSTextView
+        let inText = window.firstResponder is NSTextView
         let action = interviewKeyboardAction(
             keyCode: Int(event.keyCode),
             characters: event.type == .keyDown ? event.characters : nil,
@@ -190,7 +212,9 @@ package final class KeyboardRouter: KeyboardRouting {
             isAutoRepeat: event.type == .keyDown && event.isARepeat,
             isTextEditor: inText && editing,
             isEditing: editing,
-            modifiers: interviewKeyModifiers(event.modifierFlags))
+            modifiers: interviewKeyModifiers(event.modifierFlags),
+            buttonCount: buttonCount?() ?? 0,
+            awaitingEditor: isAwaitingEditor?() ?? false)
 
         switch action {
         case .forward: return event
@@ -203,6 +227,7 @@ package final class KeyboardRouter: KeyboardRouting {
         case .escape: onEscape?()
         case .digit(let number): onDigit?(number)
         case .withdraw: onWithdraw?()
+        case .erasePending: onErasePending?()
         case .type(let text): onType?(text)
         }
         return nil

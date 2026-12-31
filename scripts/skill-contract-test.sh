@@ -44,6 +44,7 @@ required_skill_text = [
     "agent-questions run",
     "agent-questions resume",
     "agent-questions status",
+    "output_ready",
     "schema_version",
     "session_id",
     "source_ref",
@@ -159,6 +160,24 @@ if helper.is_file():
                         and report["items"][1]["choice_id"] == "yes",
                         "summarize keeps choice_id and source_ref")
 
+            legacy = dict(result, status="submitted")
+            answers.write_text(json.dumps(legacy), encoding="utf-8")
+            legacy_summary = run_helper("summarize", str(scratch / "batch"))
+            require(legacy_summary.returncode == 0 and json.loads(legacy_summary.stdout)["status"] == "partial",
+                    "legacy submitted batches with unanswered questions are reported as partial")
+
+            for change in (
+                {"question": dict(items[0]["question"], source_ref="synthetic:other")},
+                {"question": dict(items[0]["question"], prompt="Different?")},
+                {"choice_id": "c2"},
+                {"choice_id": "missing"},
+                {"answer_text": " "},
+            ):
+                damaged = dict(result, items=[dict(items[0], **change), *items[1:]])
+                answers.write_text(json.dumps(damaged), encoding="utf-8")
+                require(run_helper("summarize", str(scratch / "batch")).returncode == 3,
+                        "summarize must reject mismatched source fields, buttons and answers")
+
             # the app writes the session id in capitals; it is the same session
             result["session_id"] = made["session_id"].upper()
             answers.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
@@ -180,9 +199,34 @@ if helper.is_file():
             require(run_helper("summarize", str(scratch / "batch")).returncode == 3,
                     "summarize must reject a withdrawal the question does not allow")
 
+            for malformed in ("[]", "null", "{", '{"schema_version":true}', '{"items":{}}'):
+                answers.write_text(malformed, encoding="utf-8")
+                rejected = run_helper("summarize", str(scratch / "batch"))
+                require(rejected.returncode == 3 and "error" in json.loads(rejected.stderr),
+                        "malformed output must give JSON and exit 3")
+            answers.unlink()
+            absent = run_helper("summarize", str(scratch / "batch"))
+            require(absent.returncode == 3 and "error" in json.loads(absent.stderr), "missing answers give 3")
+            (scratch / "batch").chmod(0o755)
+            existing = run_helper("prepare", str(scratch / "questions.json"), "--dir", str(scratch / "batch"))
+            require(existing.returncode == 2 and (scratch / "batch").stat().st_mode & 0o777 == 0o755,
+                    "an existing directory is never changed")
+            (scratch / "boundary.json").write_text(json.dumps([{"prompt":"x"*10000, "title":"🚲"*50}]))
+            require(run_helper("prepare", str(scratch / "boundary.json"), "--dir", str(scratch / "edge")).returncode == 0,
+                    "exact byte limits are inclusive")
+
         for bad, why in (
             ([{"prompt": "  "}], "blank prompt"),
-            ([{"prompt": "x", "title": "н" * 61}], "long title"),
+            ([{"prompt": "x"*10001}], "long prompt"),
+            ([{"prompt": "x", "context": "я"*5001}], "long context"),
+            ([{"prompt": "x", "source_ref": "x"*2001}], "long source"),
+            ([{"prompt": "x", "id": "x"*2001}], "long ID"),
+            ([{"prompt": "x", "choices": [{"id": None, "label": 13}]}], "invalid choice types"),
+            ([{"prompt": "x", "choices": [{"id": "x"*501, "label": "a"}]}], "choice ID limit"),
+            ([{"prompt": "x", "choices": ["я"*1001]}], "long label"),
+            ([{"prompt": "a"*10000} for _ in range(52)], "encoded input limit"),
+            ([{"id":"é","prompt":"x"},{"id":"e\u0301","prompt":"y"}], "canonical duplicate"),
+            ([{"prompt": "x", "title": "🚲" * 51}], "long title"),
             ([{"prompt": "x", "surprise": 1}], "unknown field"),
             ([{"id": "a", "prompt": "x"}, {"id": "a", "prompt": "y"}], "duplicate ids"),
             ([{"prompt": "x", "choices": ["a", ""]}], "blank choice"),
@@ -195,6 +239,29 @@ if helper.is_file():
             (scratch / "bad.json").write_text(json.dumps(bad), encoding="utf-8")
             require(run_helper("prepare", str(scratch / "bad.json"), "--dir", str(scratch / "bad")).returncode == 2,
                     f"prepare must reject: {why}")
+
+with tempfile.TemporaryDirectory() as tmp:
+    fake = Path(tmp)
+    trace = fake / "unexpected"
+    for command in ["pgrep", "pkill", "defaults", "rm", "mktemp"]:
+        stub = fake / command
+        stub.write_text("#!/bin/sh\n" + ("exit 0\n" if command == "pgrep" else 'echo called >> "$TRACE"\n'))
+        stub.chmod(0o700)
+    guard = subprocess.run(["bash", str(root / "scripts/scripting-check.sh")],
+        env=dict(os.environ, PATH=tmp + ":" + os.environ["PATH"], TRACE=str(trace), HOME=tmp),
+        capture_output=True, text=True)
+    require(guard.returncode == 1 and "already running" in guard.stdout and not trace.exists(),
+            "a live interview must abort GUI checks before preferences, cleanup or launch")
+for folder in ("AgentQuestionsApp", "AgentQuestionsAppCore"):
+    for path in (root / "Sources" / folder).glob("*.swift"):
+        source = path.read_text()
+        require("speechDebugLog" not in source and "/tmp/vq-speech-debug" not in source,
+                f"{path.name} must not silently record interview diagnostics")
+view = (root / "Sources/AgentQuestionsApp/InterviewView.swift").read_text()
+require("ScrollView { sendPlaceholder }" in view and "ScrollView {\n                            questionPane" in view,
+        "both long questions and the list on Send must scroll")
+require(view.count(".onTapGesture { model.enterEditing() }") >= 2 and "editorFocusRequest, initial: true" in view,
+        "live and committed answers both open the editor with focus")
 
 if errors:
     for error in errors:

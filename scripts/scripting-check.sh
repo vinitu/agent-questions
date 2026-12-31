@@ -2,47 +2,39 @@
 # Scripted AppleScript dictionary check on a live synthetic session. Exercises
 # read properties, navigation, typed answers, answer buttons, withdrawing and
 # submission through the real signed app and the waiting CLI. The microphone
-# must stay closed, so the check turns AutoListen off for its run and puts the
-# old value back afterwards. This is an acceptance check,
+# stays closed through a per-launch flag. This is an acceptance check,
 # not part of `make check`: it needs a desktop session and the window takes
 # keyboard focus while the app is open. Run `make app` first, keep hands off
-# the keyboard while it runs (~20 s), and treat -609 on `submit answers` as the
+# the keyboard while it runs, and treat -609 on `submit answers` as the
 # documented connection close at synchronous termination after a commit.
 set -euo pipefail
 APP_ID="com.vinitu.agentquestions"
-HOME_DIR="$HOME"
-REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-CLI_BIN="${1:-$(swift build --show-bin-path)/agent-questions}"
-INPUT="$HOME_DIR/.config/AgentQuestions/scripting-check.json"
-OUTPUT="$HOME_DIR/.config/AgentQuestions/scripting-check-result.json"
-mkdir -p "$(dirname "$INPUT")"
-
-PASSED=""
-OLD_AUTO_LISTEN=$(defaults read "$APP_ID" AutoListen 2>/dev/null || echo unset)
-restore_auto_listen() {
-  if [ "$OLD_AUTO_LISTEN" = "unset" ]; then
-    defaults delete "$APP_ID" AutoListen 2>/dev/null || true
-  elif [ "$OLD_AUTO_LISTEN" = "1" ]; then
-    defaults write "$APP_ID" AutoListen -bool true
-  else
-    defaults write "$APP_ID" AutoListen -bool false
-  fi
-}
-cleanup() {
-  pkill -f "agent-questions run --input.*scripting-check" 2>/dev/null
-  sleep 1
-  pkill -f "Agent ?Questions\.app/Contents/MacOS" 2>/dev/null
-  sleep 1
-  local sid
-  sid=$(python3 -c "import json;print(json.load(open('$INPUT'))['session_id'])")
-  rm -rf "$HOME_DIR/Library/Application Support/AgentQuestions/sessions/$sid"
-}
-trap 'restore_auto_listen; [ -z "$PASSED" ] && { cleanup; echo "ABORTED: synthetic session scrubbed"; }' EXIT
-
 if pgrep -f "Agent ?Questions\.app/Contents/MacOS" >/dev/null; then
   echo "FAIL: Agent Questions is already running"; exit 1
 fi
 pgrep -f "agent-questions run --input" >/dev/null && { echo "FAIL: a CLI wait is already active"; exit 1; }
+
+REPO_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+CLI_BIN="${1:-$(swift build --show-bin-path)/agent-questions}"
+WORK="$(mktemp -d -t aq-script)"
+INPUT="$WORK/input.json"
+OUTPUT="$WORK/result.json"
+export AGENT_QUESTIONS_STORE_DIR="$WORK/sessions"
+export AGENT_QUESTIONS_DISABLE_AUTO_LISTEN=1
+export AGENT_QUESTIONS_APP_BUNDLE="$REPO_DIR/dist/Agent Questions.app"
+waiter=""
+cleanup() {
+  if [ -n "$waiter" ]; then
+    kill "$waiter" 2>/dev/null || true
+    wait "$waiter" 2>/dev/null || true
+  fi
+  if find "$WORK" -name app.lock -print -quit | grep -q .; then
+    echo "Test window still attached. Kept its directory $WORK" >&2
+  else
+    rm -rf "$WORK"
+  fi
+}
+trap cleanup EXIT
 
 python3 - "$INPUT" "$REPO_DIR" <<'PY'
 import json, uuid, os, sys
@@ -51,10 +43,8 @@ src["session_id"] = str(uuid.uuid4())
 json.dump(src, open(sys.argv[1], "w"), ensure_ascii=False, indent=2)
 print("session:", src["session_id"])
 PY
-rm -f "$OUTPUT"
-defaults write "$APP_ID" AutoListen -bool false
 
-"$CLI_BIN" run --input "$INPUT" --output "$OUTPUT" --timeout 600 > /tmp/vq-run-log 2>&1 &
+"$CLI_BIN" run --input "$INPUT" --output "$OUTPUT" --timeout 600 > "$WORK/run.log" 2>&1 &
 waiter=$!
 
 app_up=""
@@ -62,7 +52,7 @@ for _ in $(seq 1 30); do
   sleep 2
   if pgrep -f "Agent ?Questions\.app/Contents/MacOS" >/dev/null; then app_up=1; break; fi
 done
-[ -n "$app_up" ] || { echo "FAIL: app did not launch"; cat /tmp/vq-run-log; exit 1; }
+[ -n "$app_up" ] || { echo "FAIL: app did not launch"; cat "$WORK/run.log"; exit 1; }
 sleep 2  # prepare + scripting registry
 
 timeout_run() {
@@ -72,7 +62,11 @@ timeout_run() {
   if kill -0 "$pid" 2>/dev/null; then kill -9 "$pid"; return 124; fi
   wait "$pid"
 }
-os() { timeout_run 20 osascript -e "tell application id \"$APP_ID\" to $1"; }
+os() {
+  timeout_run 20 osascript -e "tell application id \"$APP_ID\"" \
+    -e "if (get session id) is not \"$session_id\" then error \"Unexpected interview\"" \
+    -e "$1" -e 'end tell'
+}
 chk() {
   local got="$1" want="$2" msg="$3"
   if [ "$got" = "$want" ]; then echo "ok $msg ($got)"; else
@@ -81,8 +75,8 @@ chk() {
 }
 quiet() { chk "$(os 'get interview state')" "$2" "$1"; chk "$(os 'get is recording')" "false" "$1 no capture"; }
 
-session_id=$(python3 -c "import json;print(json.load(open('$INPUT'))['session_id'])")
-chk "$(os 'get session id')" "$(python3 -c "print('$session_id'.upper())")" "AppleScript reads session id"
+session_id=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['session_id'].upper())" "$INPUT")
+chk "$(os 'get session id')" "$session_id" "AppleScript reads session id"
 chk "$(os 'get question count')" "2" "question count"
 quiet "open" "ready"
 chk "$(os 'get auto listen')" "false" "the microphone does not open by itself"
@@ -132,8 +126,8 @@ else
 fi
 
 rc=0; wait "$waiter" || rc=$?
+waiter=""
 chk "$rc" "0" "CLI waiter exits after scripted submit"
-PASSED=1
 
 python3 - "$OUTPUT" "$session_id" <<'PY'
 import json, sys

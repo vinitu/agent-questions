@@ -8,7 +8,7 @@ import AgentQuestionsCore
 //   transcript shows while the user speaks. Enter keeps what was said and moves
 //   on. Keys 1…6 pick an answer button, a letter starts typing, Backspace
 //   withdraws the question, Escape drops the current take, Command-Return sends.
-// There is no draft and no accept step: whatever the answer holds is the answer.
+// Answers autosave. A failed replacement requires confirmation before submission.
 // Every take stays bound to the question that started it, so moving on while
 // the final text is still on its way is safe.
 
@@ -42,11 +42,11 @@ package struct InterviewHint: Equatable, Identifiable, Sendable {
 /// Callers can safely retry attachment if persistence fails.
 package func withSessionAppLock<T>(
     store: SessionStore, sessionID: UUID, operation: () throws -> T
-) throws -> T {
+) throws -> (SessionLock, T) {
     let lock = store.appLock(sessionID)
     try lock.acquire()
     do {
-        return try operation()
+        return (lock, try operation())
     } catch {
         lock.releaseIfMine()
         throw error
@@ -100,22 +100,43 @@ package final class SessionViewModel: ObservableObject {
     /// The failure of the last take and the question it happened on.
     @Published package private(set) var failureHint = ""
     private var failureQuestionID: String?
+    @Published package private(set) var reviewRequired = Set<String>()
+    private var queuedMicrophone: String?
+    private var pendingEditorDismissed = false
+    private var firstReview: Int? {
+        questions.firstIndex { reviewRequired.contains($0.id) }
+    }
+    private func revealReview() {
+        guard let index = firstReview else { return }
+        if isEditing { leaveEditing(refresh: false) }
+        activeIndex = index
+        isSubmissionSelected = false
+        refreshStage()
+    }
 
     package private(set) var sessionID: UUID?
     private(set) var input: SessionInput?
     private(set) var outputPath: String?
+    private var appLock: SessionLock?
     private var closedWithoutSubmission = false
+    private var closeCompletions: [(Bool) -> Void] = []
     private var committing = false
     private var commitFailed = false
     private var saveFailed = false
 
     /// The question whose next transcript is accepted; nil drops late results.
     private var takeQuestionID: String?
+    private var takeDidRecord = false
+    private var takeHadSpeech = false
     /// A question where the microphone must not open by itself again until the
     /// user leaves it (silence, a dropped take, typing).
     private var autoListenBlockedFor: String?
     /// Keys typed while a take was finishing; nil when there are none.
-    private var pendingTyping: String?
+    private var pendingTyping: (id: String, text: String)?
+    private var awaitingEditor: Bool {
+        guard let pendingTyping else { return false }
+        return currentQuestion?.id == pendingTyping.id
+    }
     private var pendingCommit = false
     /// Set while one action changes the selection and the take together, so a
     /// synchronous speech callback cannot reopen the microphone in between.
@@ -148,25 +169,30 @@ package final class SessionViewModel: ObservableObject {
     // MARK: loading
 
     package func prepare(sessionID id: UUID) {
-        speechDebugLog.line("prepare: start")
         do {
-            let record = try store.loadRecord(id)
-            if record.state == .complete {
-                // A committed session has nothing left to interview.
+            // Read the draft and check completion under the same lock we
+            // keep through the last save. A competing opener owns its own FD.
+            guard store.sessionExists(id) else { throw SessionError.sessionNotFound(id.uuidString) }
+            let (lock, loaded) = try withSessionAppLock(store: store, sessionID: id) {
+                var record = try store.loadRecord(id)
+                guard record.state != .complete else { return nil as (SessionInput, SessionDraft, String)? }
+                let input = try store.loadInput(id)
+                let draft = try store.loadDraft(id)
+                record.state = .drafting
+                try store.updateRecord(record)
+                return (input, draft, record.outputPath)
+            }
+            guard let (input, draft, path) = loaded else {
+                lock.releaseIfMine()
                 terminate()
                 return
             }
-            if let holder = store.appLock(id).liveHolder() {
-                phaseFailed("The session is open in another process (pid \(holder)).")
-                return
-            }
-
-            input = try store.loadInput(id)
-            outputPath = record.outputPath
-
-            let draft = try store.loadDraft(id)
-            for question in input!.questions {
+            appLock = lock
+            self.input = input
+            outputPath = path
+            for question in input.questions {
                 let entry = draft.entries[question.id]
+                if entry?.needsReview == true { reviewRequired.insert(question.id) }
                 let text = entry?.text ?? ""
                 let hasText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 texts[question.id] = text
@@ -177,6 +203,7 @@ package final class SessionViewModel: ObservableObject {
                     choices[question.id] = matchingChoice(entry?.choiceID, question: question, text: text)
                 case .skipped: progress[question.id] = .skipped
                 case .withdrawn:
+                    choices[question.id] = matchingChoice(entry?.choiceID, question: question, text: text)
                     progress[question.id] = question.canWithdraw ? .withdrawn
                         : (hasText ? .answered : .unanswered)
                 default: progress[question.id] = .unanswered
@@ -199,13 +226,6 @@ package final class SessionViewModel: ObservableObject {
             }
             speech = controller
 
-            // The interview window holds the session until it is committed:
-            // take the lock and reflect it in the stored state.
-            try withSessionAppLock(store: store, sessionID: id) {
-                var opened = record
-                opened.state = .drafting
-                try store.updateRecord(opened)
-            }
             sessionID = id
 
             keyboard.onSpace = { [weak self] in self?.handleSpace() }
@@ -218,17 +238,30 @@ package final class SessionViewModel: ObservableObject {
             keyboard.onWithdraw = { [weak self] in self?.toggleWithdraw() }
             keyboard.onType = { [weak self] in self?.typeText($0) }
             keyboard.isEditing = { [weak self] in self?.isEditing ?? false }
+            keyboard.buttonCount = { [weak self] in self?.currentButtons.count ?? 0 }
+            keyboard.isAwaitingEditor = { [weak self] in self?.awaitingEditor ?? false }
+            keyboard.onErasePending = { [weak self] in
+                guard let self, self.canAct else { return }
+                if self.isEditing {
+                    self.editDraft(String(self.currentTranscript.dropLast()))
+                    return
+                }
+                guard self.awaitingEditor, self.pendingTyping?.text.isEmpty == false else { return }
+                self.pendingTyping?.text.removeLast()
+                self.autosave()
+            }
+            try lock.markReady()
             keyboard.install()
 
             // Open on the first question without a decision, or on the check.
-            let first = questions.firstIndex { progress[$0.id] == .unanswered }
+            let first = firstReview ?? questions.firstIndex { progress[$0.id] == .unanswered }
             isSubmissionSelected = first == nil
             activeIndex = first ?? max(0, questions.count - 1)
             phase = .interviewing
             refreshStage()
             maybeAutoListen()
         } catch {
-            store.appLock(id).releaseIfMine()
+            appLock?.releaseIfMine()
             phaseFailed(String(describing: error))
         }
     }
@@ -249,7 +282,10 @@ package final class SessionViewModel: ObservableObject {
     package var decidedCount: Int {
         questions.filter { (progress[$0.id] ?? .unanswered) != .unanswered }.count
     }
-    package var allDecided: Bool { !questions.isEmpty && decidedCount == questions.count }
+    package var openQuestions: [(offset: Int, element: Question)] {
+        questions.enumerated().filter { progress[$0.element.id] == .unanswered }
+    }
+    package var allDecided: Bool { reviewRequired.isEmpty && !questions.isEmpty && decidedCount == questions.count }
     package var currentTranscript: String {
         guard let question = currentQuestion else { return "" }
         return texts[question.id] ?? ""
@@ -298,8 +334,9 @@ package final class SessionViewModel: ObservableObject {
     package func moveUp() { select(row: currentRow - 1) }
     package func moveDown() { select(row: currentRow + 1) }
 
-    private var canAct: Bool {
-        !closedWithoutSubmission && phase == .interviewing && !committing
+    package var canAct: Bool {
+        !closedWithoutSubmission && closeCompletions.isEmpty && phase == .interviewing
+            && !committing && !pendingCommit
     }
 
     /// Selects a question or the final check row (row == question count), by
@@ -307,8 +344,9 @@ package final class SessionViewModel: ObservableObject {
     package func select(row: Int) {
         guard canAct, !questions.isEmpty else { return }
         let target = max(0, min(questions.count, row))
+        guard target != currentRow else { return }
+        queuedMicrophone = nil
         if isEditing { leaveEditing(refresh: false) }
-        pendingTyping = nil
         transition {
             finishTakeKeepingSpeech()
             isSubmissionSelected = target == questions.count
@@ -336,6 +374,17 @@ package final class SessionViewModel: ObservableObject {
             requestCommit()
             return
         }
+        // Enter on a visible failure explicitly keeps the displayed answer
+        // (or skips an empty one). Navigation alone never accepts stale text.
+        if let question = currentQuestion, stage == .failed || stage == .editing,
+           reviewRequired.remove(question.id) != nil {
+            clearFailure(for: question.id)
+            guard autosave() else {
+                reviewRequired.insert(question.id)
+                refreshStage()
+                return
+            }
+        }
         select(row: activeIndex + 1)
     }
 
@@ -351,7 +400,13 @@ package final class SessionViewModel: ObservableObject {
             autoListen = false
             speech.stopRecording()
         case .transcribing:
-            return
+            guard takeQuestionID != question.id, progress[question.id] != .withdrawn else { return }
+            if queuedMicrophone == question.id {
+                queuedMicrophone = nil
+                autoListenBlockedFor = question.id
+            } else {
+                queuedMicrophone = question.id
+            }
         case .idle, .done, .failed:
             guard progress[question.id] != .withdrawn else { return }
             autoListen = true
@@ -368,31 +423,64 @@ package final class SessionViewModel: ObservableObject {
             leaveEditing()
             return
         }
+        if awaitingEditor {
+            pendingEditorDismissed = true
+            return
+        }
+        if queuedMicrophone != nil {
+            queuedMicrophone = nil
+            autoListenBlockedFor = currentQuestion?.id
+            refreshStage()
+            return
+        }
         guard let question = currentQuestion, isListeningOnCurrent else { return }
         autoListenBlockedFor = question.id
         transition { discardTake() }
         refreshStage()
     }
 
+    private var editableQuestion: Question? {
+        guard canAct, let question = currentQuestion, progress[question.id] != .withdrawn else { return nil }
+        return question
+    }
+
+    private func clearFailure(for id: String) {
+        reviewRequired.remove(id)
+        if failureQuestionID == id {
+            failureQuestionID = nil
+            failureHint = ""
+        }
+    }
+
+    /// Merge a pending edit for the tentative decision. Rollback restores
+    /// the original text and suffix separately, so a late transcript can still land.
+    private func settlePendingInput(on question: Question) {
+        guard let pending = pendingTyping, pending.id == question.id else { return }
+        pendingTyping = nil
+        updateText(appending(pending.text, to: texts[question.id] ?? ""), for: question.id)
+    }
+
     /// Keys 1…6 and clicks on a button: the button's label becomes the answer
     /// and the next question opens.
     package func chooseButton(at index: Int) {
-        guard canAct, let question = currentQuestion else { return }
+        guard let question = editableQuestion else { return }
         let buttons = answerButtons(for: question)
         guard buttons.indices.contains(index) else { return }
         let button = buttons[index]
         if isEditing { leaveEditing(refresh: false) }
-        pendingTyping = nil
-        if takeQuestionID == question.id { transition { discardTake() } }
         let saved = snapshot(question.id)
+        settlePendingInput(on: question)
         texts[question.id] = button.label
         progress[question.id] = .answered
         choices[question.id] = button.id
+        reviewRequired.remove(question.id)
         guard autosave() else {
             restore(saved, question.id)
             refreshStage()
             return
         }
+        if takeQuestionID == question.id { transition { discardTake() } }
+        clearFailure(for: question.id)
         select(row: activeIndex + 1)
     }
 
@@ -401,8 +489,8 @@ package final class SessionViewModel: ObservableObject {
     package func toggleWithdraw() {
         guard canAct, let question = currentQuestion, question.canWithdraw else { return }
         if isEditing { leaveEditing(refresh: false) }
-        pendingTyping = nil
         let saved = snapshot(question.id)
+        settlePendingInput(on: question)
         if progress[question.id] == .withdrawn {
             progress[question.id] = hasText(question.id) ? .answered : .unanswered
             guard autosave() else {
@@ -415,13 +503,15 @@ package final class SessionViewModel: ObservableObject {
             maybeAutoListen()
             return
         }
-        if takeQuestionID == question.id { transition { discardTake() } }
         progress[question.id] = .withdrawn
+        reviewRequired.remove(question.id)
         guard autosave() else {
             restore(saved, question.id)
             refreshStage()
             return
         }
+        if takeQuestionID == question.id { transition { discardTake() } }
+        clearFailure(for: question.id)
         select(row: activeIndex + 1)
     }
 
@@ -429,27 +519,29 @@ package final class SessionViewModel: ObservableObject {
     /// added to the answer. A take in progress finishes first and keeps what
     /// was said; the keys wait for it.
     package func typeText(_ text: String) {
-        guard canAct, let question = currentQuestion else { return }
+        guard let question = editableQuestion else { return }
+        queuedMicrophone = nil
+        pendingEditorDismissed = false
         if isEditing {
             // Keys that arrived before the editor took focus.
             appendTyped(text, to: question)
             return
         }
-        if let speech, speech.phase.isBusy {
-            pendingTyping = (pendingTyping ?? "") + text
-            if takeQuestionID == question.id {
-                switch speech.phase {
-                case .recording: speech.stopRecording()
-                case .starting:
-                    autoListenBlockedFor = question.id
-                    transition { discardTake() }
-                default: break
-                }
+        // Only the owner of the in-flight take has to wait. Other rows
+        // accept and autosave edits immediately, even during transcription.
+        if let speech, speech.phase.isBusy, takeQuestionID == question.id {
+            if case .starting = speech.phase {
+                autoListenBlockedFor = question.id
+                transition { discardTake() }
+            } else {
+                pendingTyping = (question.id, (pendingTyping?.text ?? "") + text)
+                autosave()
+                if speech.phase.isRecording { speech.stopRecording() }
+                refreshStage()
+                return
             }
-            refreshStage()
-            if !(speech.phase.isBusy) { flushPendingTyping() }
-            return
         }
+        if !text.isEmpty { clearFailure(for: question.id) }
         beginTyping(appending: text, on: question)
     }
 
@@ -458,19 +550,23 @@ package final class SessionViewModel: ObservableObject {
         typeText("")
     }
 
-    private func beginTyping(appending text: String, on question: Question) {
-        var answer = texts[question.id] ?? ""
-        if !text.isEmpty {
-            if answer.isEmpty || answer.last?.isWhitespace == true || text.first?.isWhitespace == true {
-                answer += text
-            } else {
-                answer += " " + text
-            }
+    private func appending(_ suffix: String, to text: String) -> String {
+        if text.isEmpty || suffix.isEmpty || text.last?.isWhitespace == true || suffix.first?.isWhitespace == true {
+            return text + suffix
         }
-        texts[question.id] = answer
-        choices[question.id] = nil
-        progress[question.id] = answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return text + " " + suffix
+    }
+
+    private func updateText(_ text: String, for id: String) {
+        guard texts[id] != text else { return }
+        texts[id] = text
+        choices[id] = nil
+        progress[id] = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? .unanswered : .answered
+    }
+
+    private func beginTyping(appending text: String, on question: Question) {
+        updateText(appending(text, to: texts[question.id] ?? ""), for: question.id)
         isEditing = true
         autoListenBlockedFor = question.id
         if failureQuestionID == question.id { failureHint = "" }
@@ -486,37 +582,42 @@ package final class SessionViewModel: ObservableObject {
     }
 
     private func flushPendingTyping() {
-        guard let text = pendingTyping else { return }
+        guard let pending = pendingTyping else { return }
         pendingTyping = nil
-        guard let question = currentQuestion else { return }
-        beginTyping(appending: text, on: question)
+        if !pendingEditorDismissed,
+           let question = editableQuestion, question.id == pending.id {
+            beginTyping(appending: pending.text, on: question)
+        } else {
+            updateText(appending(pending.text, to: texts[pending.id] ?? ""), for: pending.id)
+            autosave()
+        }
     }
 
     // MARK: editing
 
     /// The editor binding: what the field holds is the answer.
     package func editDraft(_ text: String) {
-        guard !closedWithoutSubmission, isEditing, let question = currentQuestion else { return }
-        texts[question.id] = text
-        choices[question.id] = nil
-        progress[question.id] = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? .unanswered : .answered
+        guard isEditing, let question = editableQuestion, texts[question.id] != text else { return }
+        clearFailure(for: question.id)
+        updateText(text, for: question.id)
         autosave()
         refreshStage()
     }
 
     /// AppleScript `type answer`: sets the answer of the selected question
     /// under the same rules as typing, without moving on.
-    package func setAnswerText(_ text: String) {
-        guard canAct, !(speech?.phase.isBusy ?? false), let question = currentQuestion else { return }
+    @discardableResult
+    package func setAnswerText(_ text: String) -> Bool {
+        guard let question = editableQuestion,
+              takeQuestionID != question.id || speech?.phase.isBusy != true else { return false }
+        queuedMicrophone = nil
         if isEditing { leaveEditing(refresh: false) }
-        texts[question.id] = text
-        choices[question.id] = nil
-        progress[question.id] = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? .unanswered : .answered
+        updateText(text, for: question.id)
+        clearFailure(for: question.id)
         autoListenBlockedFor = question.id
-        autosave()
+        let saved = autosave()
         refreshStage()
+        return saved
     }
 
     package func leaveEditing(refresh: Bool = true) {
@@ -532,6 +633,8 @@ package final class SessionViewModel: ObservableObject {
         guard let speech else { return }
         if failureQuestionID == question.id { failureHint = "" }
         failureQuestionID = nil
+        takeDidRecord = false
+        takeHadSpeech = false
         takeQuestionID = question.id
         liveText = ""
         liveQuestionID = question.id
@@ -556,7 +659,7 @@ package final class SessionViewModel: ObservableObject {
         liveQuestionID = nil
         guard let speech else { return }
         switch speech.phase {
-        case .starting, .recording: speech.cancelRecording()
+        case .starting, .recording, .transcribing: speech.cancelRecording()
         default: break
         }
     }
@@ -568,7 +671,7 @@ package final class SessionViewModel: ObservableObject {
         guard autoListen, canAct, !transitioning, !isEditing, !isSubmissionSelected,
               pendingTyping == nil, !pendingCommit,
               let question = currentQuestion,
-              progress[question.id] == .unanswered,
+              progress[question.id] == .unanswered, !reviewRequired.contains(question.id),
               autoListenOnButtons || answerButtons(for: question).isEmpty,
               autoListenBlockedFor != question.id,
               let speech, !speech.phase.isBusy
@@ -581,6 +684,7 @@ package final class SessionViewModel: ObservableObject {
         guard !closedWithoutSubmission, takeQuestionID == questionID else { return }
         liveQuestionID = questionID
         liveText = text
+        if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { takeHadSpeech = true }
         refreshStage()
     }
 
@@ -600,23 +704,37 @@ package final class SessionViewModel: ObservableObject {
         texts[questionID] = cleaned
         choices[questionID] = nil
         if progress[questionID] != .withdrawn { progress[questionID] = .answered }
-        if failureQuestionID == questionID { failureHint = "" }
+        clearFailure(for: questionID)
         autosave()
         refreshStage()
     }
 
     private func speechStateChanged(_ speechPhase: SpeechPhase) {
         guard !closedWithoutSubmission else { return }
+        var failedTake = false
         switch speechPhase {
         case .failed(let reason):
             // Only a take nobody dropped reports its failure.
             if let questionID = takeQuestionID {
+                // Empty auto-listening is allowed on a partial send. A
+                // device error or a lost utterance needs an explicit retry.
+                let unavailable = [SpeechFailure.deviceUnavailable.message,
+                                   SpeechFailure.permissionDenied.message].contains(reason)
+                failedTake = takeHadSpeech || (reason != SpeechFailure.silent.message
+                    && (!unavailable || takeDidRecord || hasText(questionID) || pendingCommit || !closeCompletions.isEmpty))
+                if failedTake {
+                    reviewRequired.insert(questionID)
+                    queuedMicrophone = nil
+                }
                 failureQuestionID = questionID
                 failureHint = reason
                 autoListenBlockedFor = questionID
                 // Silence only stops the microphone on this question; a missing
                 // permission or device stops it opening by itself at all.
-                if reason != SpeechFailure.silent.message { autoListen = false }
+                if [SpeechFailure.permissionDenied.message, SpeechFailure.deviceUnavailable.message,
+                    SpeechFailure.unsupportedFormat.message].contains(reason) {
+                    autoListen = false
+                }
             }
             takeQuestionID = nil
             liveText = ""
@@ -624,16 +742,35 @@ package final class SessionViewModel: ObservableObject {
         case .idle, .done:
             liveText = ""
             liveQuestionID = nil
-        case .starting, .recording, .transcribing:
+        case .recording:
+            takeDidRecord = true
+        case .starting, .transcribing:
             break
         }
         refreshStage()
-        guard !speechPhase.isBusy, !transitioning else { return }
-        if pendingCommit {
+        guard !speechPhase.isBusy else { return }
+        // stopRecording can report a lost device synchronously during selection.
+        if failedTake { autosave() }
+        guard !transitioning || pendingCommit else { return }
+        flushPendingTyping()
+        if !closeCompletions.isEmpty {
+            if failedTake || (saveFailed && !autosave()) {
+                let callbacks = closeCompletions
+                closeCompletions.removeAll()
+                keyboard.install()
+                if failedTake { revealReview() } else { refreshStage() }
+                for callback in callbacks { callback(false) }
+            } else {
+                finishClose()
+            }
+        } else if pendingCommit {
             pendingCommit = false
             commitAll()
-        } else if pendingTyping != nil {
-            flushPendingTyping()
+        } else if let id = queuedMicrophone, let question = editableQuestion,
+                  question.id == id, !isEditing {
+            queuedMicrophone = nil
+            autoListen = true
+            startTake(on: question)
         } else {
             maybeAutoListen()
         }
@@ -645,16 +782,25 @@ package final class SessionViewModel: ObservableObject {
     package func refreshStage() {
         guard phase == .interviewing else { return }
         statusIsError = false
-        if committing {
+        if committing || pendingCommit {
             stage = .sending
-            statusText = InterviewText.sendingStatus
+            statusText = pendingCommit ? "Finishing transcription…" : InterviewText.sendingStatus
             hints = []
             return
+        }
+        defer {
+            if saveFailed {
+                statusText = InterviewText.saveFailureStatus
+                statusIsError = true
+            }
         }
         if isSubmissionSelected {
             stage = .review
             let left = questions.count - decidedCount
-            if commitFailed {
+            if !reviewRequired.isEmpty {
+                statusText = "Check failed recordings before sending."
+                statusIsError = true
+            } else if commitFailed {
                 statusText = InterviewText.commitFailureStatus
                 statusIsError = true
             } else {
@@ -681,8 +827,11 @@ package final class SessionViewModel: ObservableObject {
 
         if isEditing {
             stage = .editing
-            statusText = ""
-            hints = [enterNext, InterviewHint(InterviewText.escKey, InterviewText.leaveFieldVerb),
+            let review = reviewRequired.contains(question.id)
+            statusText = review ? "Recording failed." : ""
+            statusIsError = review
+            let confirm = InterviewHint(InterviewText.enterKey, hasText(question.id) ? "Keep answer" : "Skip")
+            hints = [review ? confirm : enterNext, InterviewHint(InterviewText.escKey, InterviewText.leaveFieldVerb),
                      InterviewHint("⇧Enter", InterviewText.newLineVerb)]
         } else if listening, case .starting = speechPhase {
             stage = .starting
@@ -705,11 +854,21 @@ package final class SessionViewModel: ObservableObject {
             stage = .transcribing
             statusText = InterviewText.transcribingStatus
             hints = [enterNext]
+        } else if queuedMicrophone == question.id {
+            stage = .transcribing
+            statusText = "Waiting to record…"
+            hints = [InterviewHint(InterviewText.spaceKey, "Cancel"), enterNext]
         } else if state == .withdrawn {
             stage = .withdrawn
             statusText = InterviewText.withdrawnStatus
             hints = [InterviewHint(InterviewText.withdrawKey, InterviewText.restoreVerb), enterNext]
-        } else if state == .unanswered, failureQuestionID == question.id, !failureHint.isEmpty {
+        } else if reviewRequired.contains(question.id) {
+            stage = .failed
+            statusText = "Recording failed."
+            statusIsError = true
+            hints = compose(InterviewHint(InterviewText.enterKey, hasText(question.id) ? "Keep answer" : "Skip"),
+                            speak, digits, type)
+        } else if failureQuestionID == question.id, !failureHint.isEmpty {
             stage = .failed
             statusText = failureHint
             statusIsError = true
@@ -724,18 +883,35 @@ package final class SessionViewModel: ObservableObject {
             statusText = ""
             hints = compose(speak, digits, type, enterSkip)
         }
-        if saveFailed {
-            statusText = InterviewText.saveFailureStatus
-            statusIsError = true
-        }
     }
 
     // MARK: closing
 
     /// Closing or quitting keeps the latest autosaved draft and makes the
     /// session attachable again without committing a result.
-    package func closeWithoutSubmitting() {
-        guard !closedWithoutSubmission else { return }
+    /// Returns true if the caller must defer termination until the callback.
+    /// A take kept with Space or Enter owns its slot until the final save.
+    @discardableResult
+    package func closeWithoutSubmitting(onSaved: @escaping (Bool) -> Void = { _ in }) -> Bool {
+        guard !closedWithoutSubmission else { return false }
+        pendingCommit = false
+        queuedMicrophone = nil
+        if takeQuestionID != nil, let speech, speech.phase == .transcribing || speech.phase.isRecording {
+            if closeCompletions.isEmpty { keyboard.remove() }
+            closeCompletions.append(onSaved)
+            if speech.phase.isRecording { speech.stopRecording() }
+            return true
+        }
+        if phase == .interviewing && saveFailed && !autosave() {
+            // AppKit must receive .terminateLater before we reply.
+            Task { @MainActor in onSaved(false) }
+            return true
+        }
+        finishClose()
+        return false
+    }
+
+    private func finishClose() {
         closedWithoutSubmission = true
         keyboard.remove()
         speech?.onTranscript = nil
@@ -743,9 +919,10 @@ package final class SessionViewModel: ObservableObject {
         speech?.onLiveText = nil
         speech?.cancelRecording()
         speech?.endRunCleanup()
-        if let sessionID {
-            store.appLock(sessionID).releaseIfMine()
-        }
+        appLock?.releaseIfMine()
+        let callbacks = closeCompletions
+        closeCompletions.removeAll()
+        for callback in callbacks { callback(true) }
     }
 
     // MARK: draft persistence
@@ -762,12 +939,17 @@ package final class SessionViewModel: ObservableObject {
         return choice
     }
 
-    private typealias Snapshot = (text: String?, progress: QuestionProgress?, choice: String?)
-    private func snapshot(_ id: String) -> Snapshot { (texts[id], progress[id], choices[id]) }
+    private typealias Snapshot = (text: String?, progress: QuestionProgress?, choice: String?,
+                                  review: Bool, pending: (id: String, text: String)?)
+    private func snapshot(_ id: String) -> Snapshot {
+        (texts[id], progress[id], choices[id], reviewRequired.contains(id), pendingTyping)
+    }
     private func restore(_ saved: Snapshot, _ id: String) {
+        pendingTyping = saved.pending
         texts[id] = saved.text
         progress[id] = saved.progress
         choices[id] = saved.choice
+        if saved.review { reviewRequired.insert(id) }
     }
 
     @discardableResult
@@ -776,13 +958,20 @@ package final class SessionViewModel: ObservableObject {
         var draft = SessionDraft(sessionID: sessionID)
         draft.inputDeviceUID = speech?.persistedDeviceUID
         for question in questions {
-            let state = progress[question.id] ?? .unanswered
-            let text = texts[question.id] ?? ""
+            var state = progress[question.id] ?? .unanswered
+            var text = texts[question.id] ?? ""
+            var choice = choices[question.id]
+            if let pendingTyping, pendingTyping.id == question.id, !pendingTyping.text.isEmpty {
+                text = appending(pendingTyping.text, to: text)
+                state = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .unanswered : .answered
+                choice = nil
+            }
             draft.entries[question.id] = DraftEntry(
                 state: draftEntryState(state),
                 text: text.isEmpty ? nil : text,
                 updatedAtUnix: Date().timeIntervalSince1970,
-                choiceID: state == .answered ? choices[question.id] : nil)
+                choiceID: state == .answered || state == .withdrawn ? choice : nil)
+            if reviewRequired.contains(question.id) { draft.entries[question.id]?.needsReview = true }
         }
         do {
             try store.saveDraft(draft)
@@ -810,13 +999,14 @@ package final class SessionViewModel: ObservableObject {
     /// progress finishes first; its text is part of the batch.
     package func requestCommit() {
         guard canAct else { return }
+        queuedMicrophone = nil
         if isEditing { leaveEditing(refresh: false) }
-        pendingTyping = nil
         if let speech, speech.phase.isBusy {
             pendingCommit = true
             transition { finishTakeKeepingSpeech() }
             refreshStage()
-            if !speech.phase.isBusy {
+            if !speech.phase.isBusy && pendingCommit {
+                flushPendingTyping()
                 pendingCommit = false
                 commitAll()
             }
@@ -826,7 +1016,8 @@ package final class SessionViewModel: ObservableObject {
     }
 
     package func commitAll() {
-        guard let sessionID, !committing, !(speech?.phase.isBusy ?? false) else { return }
+        guard let sessionID, canAct, !(speech?.phase.isBusy ?? false) else { return }
+        guard reviewRequired.isEmpty else { revealReview(); return }
         if isEditing { leaveEditing(refresh: false) }
         committing = true
         commitFailed = false
@@ -836,8 +1027,7 @@ package final class SessionViewModel: ObservableObject {
             let result = buildResult()
             try validateSessionResult(result, against: input)
             try store.commitResult(result)
-            speechDebugLog.line("commit ok: \(result.items.count) items")
-            store.appLock(sessionID).releaseIfMine()
+            appLock?.releaseIfMine()
             committing = false
             phase = .finished(result.status)
             try? FileManager.default.removeItem(
@@ -845,8 +1035,8 @@ package final class SessionViewModel: ObservableObject {
             terminate()
         } catch {
             committing = false
+            isSubmissionSelected = true
             commitFailed = true
-            speechDebugLog.line("commit FAILED: \(error)")
             refreshStage()
         }
     }

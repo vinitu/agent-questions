@@ -4,28 +4,6 @@ import Speech
 import SwiftUI
 import AgentQuestionsCore
 
-/// Throwaway field-debug log for the speech chain (step-3 tuning); writes to
-/// /tmp so nothing user-related is stored in the checkout.
-package let speechDebugLog = SpeechDebugLog()
-
-package final class SpeechDebugLog: @unchecked Sendable {
-    private let lock = NSLock()
-    package func line(_ text: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        let stamped = "[\(Date().formatted(.dateTime.hour().minute().second()))] \(text)\n"
-        let url = URL(fileURLWithPath: "/tmp/vq-speech-debug.log")
-        if !FileManager.default.fileExists(atPath: url.path) {
-            FileManager.default.createFile(atPath: url.path, contents: nil)
-        }
-        if let handle = FileHandle(forWritingAtPath: url.path) {
-            handle.seekToEndOfFile()
-            handle.write(Data(stamped.utf8))
-            handle.closeFile()
-        }
-    }
-}
-
 // Speech capture for the interview: device selection, input meter, elapsed
 // time, per-question local audio for playback, and transcription through
 // DictationTranscriber (primary) with an SFSpeechRecognizer on-device fallback
@@ -125,32 +103,76 @@ final class PCMFormatError: Error, CustomStringConvertible {
 
 // MARK: - capture session
 
+/// Measure the arrival of PCM, including silent buffers. An interruption
+/// without an AVFoundation notification must not leave the UI listening.
+final class CaptureHealth: @unchecked Sendable {
+    private let lock = NSLock()
+    private var lastBuffer: TimeInterval?
+    private var start: TimeInterval
+
+    init(now: TimeInterval = ProcessInfo.processInfo.systemUptime) { start = now }
+
+    func started(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lock.withLock { start = now }
+    }
+
+    func received(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        lock.withLock { lastBuffer = now }
+    }
+
+    func stalled(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        lock.withLock { now - (lastBuffer ?? start) >= 5 }
+    }
+
+    var hasSamples: Bool { lock.withLock { lastBuffer != nil } }
+}
+
+final class CaptureObservers {
+    private let center: NotificationCenter
+    private var tokens = [NSObjectProtocol]()
+
+    init(session: NSObject, device: NSObject, center: NotificationCenter = .default,
+         failure: @escaping @Sendable () -> Void) {
+        self.center = center
+        for name in [AVCaptureSession.runtimeErrorNotification, AVCaptureSession.wasInterruptedNotification] {
+            tokens.append(center.addObserver(forName: name, object: session, queue: nil) { _ in failure() })
+        }
+        tokens.append(center.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification,
+                                         object: device, queue: nil) { _ in failure() })
+    }
+
+    deinit { tokens.forEach(center.removeObserver) }
+}
+
 /// Wraps AVCaptureSession for one microphone and forwards PCM buffers. PCM
 /// sources only; non-PCM sources surface `.unsupportedFormat`.
 /// ONE capture session per controller, reused across questions: creating a
 /// fresh AVCaptureSession for the same device made every recording after the
 /// first deliver silence. configure() rebinds a changed device; run()/stop()
 /// just start and stop the flow of buffers.
-final class MicCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
+final class MicCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
+    // All device and session operations run in order here. Sample delivery
+    // and the identity of the current attempt belong to delegateQueue.
+    private let sessionQueue = DispatchQueue(label: "agentquestions.session")
+    private var activeID: UUID?
     private let session = AVCaptureSession()
+    private var observers: CaptureObservers?
     private var deviceInput: AVCaptureDeviceInput?
     private var audioOutput: AVCaptureAudioDataOutput?
     private var outputConfigured = false
     private let delegateQueue = DispatchQueue(label: "agentquestions.capture")
-    var onBuffer: (@Sendable (AVAudioPCMBuffer, AVAudioFormat) -> Void)?
-    var onError: (@Sendable (Error) -> Void)?
-    private let queue = DispatchQueue(label: "agentquestions.capture")
+    private var onBuffer: (@Sendable (AVAudioPCMBuffer, AVAudioFormat) -> Void)?
+    private var onError: (@Sendable (Error) -> Void)?
 
-    func configure(device: AVCaptureDevice) throws {
-        speechDebugLog.line("capture configure device=\(device.localizedName)")
-        if let current = deviceInput, current.device.uniqueID == device.uniqueID,
+
+    private func configure(device: AVCaptureDevice) throws {
+        if let current = deviceInput, current.device.isConnected, current.device.uniqueID == device.uniqueID,
            outputConfigured, audioOutput != nil {
             return // already bound to this device with a live output
         }
         session.beginConfiguration()
         defer {
             session.commitConfiguration()
-            speechDebugLog.line("capture configured: inputs=\(session.inputs.count) outputs=\(session.outputs.count)")
         }
         session.sessionPreset = .high
         let input: AVCaptureDeviceInput
@@ -162,9 +184,10 @@ final class MicCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
         if let current = deviceInput {
             session.removeInput(current)
         }
-        deviceInput = input
+        deviceInput = nil
         guard session.canAddInput(input) else { throw SpeechFailure.deviceUnavailable }
         session.addInput(input)
+        deviceInput = input
 
         // THE output: without it buffers never flow. Added exactly once and
         // kept across rebinds.
@@ -179,17 +202,50 @@ final class MicCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate {
         }
     }
 
-    func run() throws {
-        guard deviceInput != nil, outputConfigured else {
-            throw SpeechFailure.deviceUnavailable
+    func start(_ run: RecordingRun, deviceUID: String, onError: @escaping @Sendable (Error) -> Void) -> AsyncStream<Bool> {
+        let id = UUID()
+        delegateQueue.sync { activeID = id }
+        let (stream, result) = AsyncStream<Bool>.makeStream()
+        sessionQueue.async { [self] in
+            defer { result.finish() }
+            guard delegateQueue.sync(execute: { activeID == id }),
+                  let device = AVCaptureDevice(uniqueID: deviceUID) else { return }
+            do { try configure(device: device) } catch { return }
+            let attached = delegateQueue.sync {
+                guard activeID == id else { return false }
+                onBuffer = { buffer, format in run.handle(buffer: buffer, format: format) }
+                self.onError = onError
+                return true
+            }
+            guard attached else { return }
+            observers = CaptureObservers(session: session, device: device) {
+                onError(SpeechFailure.deviceUnavailable)
+            }
+            if !session.isRunning { session.startRunning() }
+            result.yield(session.isRunning)
         }
-        guard !session.isRunning else { return }
-        session.startRunning()
-        speechDebugLog.line("capture session running")
+        return stream
     }
 
     func stop() {
-        if session.isRunning { session.stopRunning() }
+        // Detach synchronously even if the driver is blocked in startRunning.
+        // The queued stop precedes any subsequent device change or new take.
+        delegateQueue.sync {
+            activeID = nil
+            onBuffer = nil
+            onError = nil
+        }
+        sessionQueue.async { [self] in
+            observers = nil
+            if session.isRunning { session.stopRunning() }
+        }
+    }
+
+    static func didStart(_ stream: AsyncStream<Bool>, seconds: Double = 8) async -> Bool {
+        await withTimeoutOrDefault(seconds: seconds, default: false) {
+            for await started in stream { return started }
+            return false
+        }
     }
 
     func captureOutput(
@@ -234,6 +290,7 @@ final class DictationPipeline: @unchecked Sendable {
 
     struct ResultSummary: Sendable {
         var text = ""
+        var failed = false
         var finalCount = 0
         /// Partial results while the user speaks: zero means no live transcript.
         var volatileCount = 0
@@ -253,11 +310,16 @@ final class DictationPipeline: @unchecked Sendable {
         }
         bestFormat = best
         try await analyzer.prepareToAnalyze(in: best, withProgressReadyHandler: nil)
+        try Task.checkCancellation()
         let (stream, source) = AsyncStream<AnalyzerInput>.makeStream(
             of: AnalyzerInput.self, bufferingPolicy: .unbounded)
         inputSource = source
         try await analyzer.start(inputSequence: stream)
-        speechDebugLog.line("pipeline ready, format \(best.description)")
+        if Task.isCancelled {
+            source.finish()
+            await analyzer.cancelAndFinishNow()
+            throw CancellationError()
+        }
         let module = self.module
         let volatileBox = self.volatileBox
         let finalsBox = self.finalsBox
@@ -280,6 +342,12 @@ final class DictationPipeline: @unchecked Sendable {
         }
     }
 
+    static func prepare(locale: Locale) async -> DictationPipeline? {
+        await withTimeoutOrDefault(seconds: 15, default: nil) {
+            try? await DictationPipeline(locale: locale)
+        }
+    }
+
     func feed(_ buffer: AVAudioPCMBuffer) {
         inputSource.yield(AnalyzerInput(buffer: buffer))
     }
@@ -292,22 +360,26 @@ final class DictationPipeline: @unchecked Sendable {
             .joined(separator: " ")
     }
 
-    /// Finalizes and waits for the last final result. `timeout` guards against
-    /// a wedged model.
+    func cancel() {
+        inputSource.finish()
+        resultsTask?.cancel()
+        Task { await analyzer.cancelAndFinishNow() }
+    }
+
+    /// The deadline covers both analyzer finalization and the results stream.
     func finish(timeoutSeconds: Double = 15) async -> ResultSummary {
         inputSource.finish()
-        do {
-            try await analyzer.finalizeAndFinishThroughEndOfInput()
-        } catch {
-            speechDebugLog.line("finalize failed: \(error)")
-            return ResultSummary()
+        let failure = ResultSummary(failed: true)
+        let summary = await withTimeoutOrDefault(seconds: timeoutSeconds, default: failure) { [self] in
+            do {
+                try await analyzer.finalizeAndFinishThroughEndOfInput()
+                guard let resultsTask else { return failure }
+                return try await resultsTask.value
+            } catch {
+                return failure
+            }
         }
-        guard let resultsTask else { return ResultSummary() }
-        let summary = await withTimeoutOrDefault(
-            seconds: timeoutSeconds, default: ResultSummary()) {
-            (try? await resultsTask.value) ?? ResultSummary()
-        }
-        speechDebugLog.line("dictation finish: finals=\(summary.finalCount) volatiles=\(summary.volatileCount) len=\(summary.text.count)")
+        if summary.failed { cancel() }
         return summary
     }
 }
@@ -324,61 +396,75 @@ final class VolatileBox: @unchecked Sendable {
 
 /// SFSpeechRecognizer on-device transcription of the saved audio file; the
 /// fallback when the dictation pipeline yields nothing.
-private enum FileFallback {
+enum FileFallback {
+    // Apple's documented no-speech result is distinct from a service error
+    // or a timeout. Ambient volume alone cannot tell us whether anyone spoke.
+    static func noSpeech(_ error: NSError) -> Bool {
+        error.domain == "kAFAssistantErrorDomain" && error.code == 1110
+    }
+
     static func transcribe(fileURL: URL, timeoutSeconds: Double = 60) async -> String? {
-        speechDebugLog.line("fallback file: \(fileURL.lastPathComponent)")
         // No requestAuthorization here on purpose: on-device recognition does
         // not need it (the prototype measured 10/10 without it), and the TCC
         // prompt path aborts the process when the launcher was a terminal.
         guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "ru-RU")),
               recognizer.isAvailable
         else {
-            speechDebugLog.line("fallback: recognizer unavailable")
             return nil
         }
         let request = SFSpeechURLRecognitionRequest(url: fileURL)
         request.shouldReportPartialResults = false
         request.requiresOnDeviceRecognition = true
 
-        let outcome = await withTimeoutOrDefault(
-            seconds: timeoutSeconds, default: nil
-        ) { @MainActor in
-            await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
-                _ = recognizer.recognitionTask(with: request) { result, error in
-                    if let result, result.isFinal {
-                        let text = result.bestTranscription.formattedString
-                        speechDebugLog.line("fallback final len=\(text.count)")
-                        continuation.resume(returning: text)
-                    } else if let error {
-                        speechDebugLog.line("fallback error: \(error) domain=\(String(describing: (error as NSError?)?.domain))")
-                        continuation.resume(returning: nil)
-                    } else if result == nil {
-                        speechDebugLog.line("fallback nil result, no error")
-                        continuation.resume(returning: nil)
-                    }
-                }
+        // AsyncStream finishes once even if cancellation and a final result
+        // arrive together. A timed-out consumer cancels the real recognizer.
+        let (stream, continuation) = AsyncStream<String?>.makeStream()
+        let task = recognizer.recognitionTask(with: request) { result, error in
+            if let result, result.isFinal {
+                continuation.yield(result.bestTranscription.formattedString)
+            } else if let error {
+                continuation.yield(noSpeech(error as NSError) ? "" : nil)
+            } else if result == nil {
+                continuation.yield(nil)
+            } else {
+                return
             }
+            continuation.finish()
         }
-        return outcome as String?? ?? nil
+        defer {
+            continuation.finish()
+            task.cancel()
+        }
+        return await withTimeoutOrDefault(seconds: timeoutSeconds, default: nil) {
+            for await text in stream { return text }
+            return nil
+        }
     }
 }
 
-/// Races an async operation against a timeout; falls back to `default`.
+/// A structured task group waits even for cancelled children. Apple Speech
+/// can stop delivering callbacks entirely, so race independent tasks and
+/// cancel both on return. Late completions cannot resume the caller twice.
 package func withTimeoutOrDefault<T: Sendable>(
     seconds: Double, default defaultValue: T, _ operation: @escaping @Sendable () async -> T
 ) async -> T {
-    await withTaskGroup(of: T.self) { group in
-        group.addTask { await operation() }
-        group.addTask {
-            do { try await Task.sleep(for: .seconds(seconds)) } catch {}
-            return defaultValue
-        }
-        let first = await group.next() ?? defaultValue
-        group.cancelAll()
-        return first
+    let (stream, continuation) = AsyncStream<T>.makeStream(bufferingPolicy: .bufferingOldest(1))
+    let work = Task {
+        guard !Task.isCancelled else { return }
+        continuation.yield(await operation())
     }
+    let timer = Task {
+        do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+        continuation.yield(defaultValue)
+    }
+    defer {
+        continuation.finish()
+        work.cancel()
+        timer.cancel()
+    }
+    for await result in stream { return result }
+    return defaultValue
 }
-
 
 // MARK: - recording run
 
@@ -394,6 +480,7 @@ final class RecordingRun: @unchecked Sendable {
     }
 
     let token: CaptureToken
+    let health = CaptureHealth()
     private(set) var active = false
     private var pipeline: DictationPipeline?
     private var analyzerFormat: AVAudioFormat?
@@ -420,6 +507,13 @@ final class RecordingRun: @unchecked Sendable {
     /// Stops the flow of buffers into this run without finishing it.
     func stop() {
         active = false
+        audioFile = nil
+    }
+
+    func discard() {
+        stop()
+        pipeline?.cancel()
+        try? FileManager.default.removeItem(at: audioURL)
     }
 
     /// Live partial transcript from the dictation pipeline, if any.
@@ -429,32 +523,34 @@ final class RecordingRun: @unchecked Sendable {
 
     /// Returns the recognized text through the dictation pipeline, or through
     /// the file fallback, or an empty string when nothing was recognized.
-    func finish() async -> (text: String, engine: String) {
-        active = false
-        speechDebugLog.line("run finish for \(token.questionID)")
+    func finish() async -> (text: String, engine: String, failed: Bool) {
+        precondition(!active)
+        var failed = pipeline == nil
         var text = ""
         var engine = "DictationTranscriber"
         if let pipeline {
             let summary = await pipeline.finish(timeoutSeconds: 15)
             text = summary.text
-        } else {
-            speechDebugLog.line("pipeline was nil at finish")
+            failed = summary.failed
         }
         if TranscriptCleaner.clean(text).isEmpty, FileManager.default.fileExists(atPath: audioURL.path) {
             if let fallback = await FileFallback.transcribe(fileURL: audioURL) {
                 text = fallback
+                failed = false
                 engine = "SFSpeechRecognizer"
             } else {
-                speechDebugLog.line("fallback returned nothing")
+                failed = true
             }
         }
-        if text.isEmpty {
-            speechDebugLog.line("finish produced NO text for \(token.questionID)")
+        if TranscriptCleaner.clean(text).isEmpty && !currentVolatile().isEmpty {
+            failed = true
         }
-        return (text, engine)
+        return (text, engine, failed)
     }
 
     func handle(buffer: AVAudioPCMBuffer, format: AVAudioFormat) {
+        guard active else { return }
+        health.received()
         let level = SpeechMeter.rms(of: buffer)
         let clamped = min(max(level * 4, 0), 1)
         onLevel?(clamped)
@@ -464,7 +560,6 @@ final class RecordingRun: @unchecked Sendable {
             audioFile = try? AVAudioFile(
                 forWriting: audioURL, settings: format.settings,
                 commonFormat: format.commonFormat, interleaved: format.isInterleaved)
-            speechDebugLog.line("audio file open: \(audioURL.lastPathComponent)")
         }
         try? audioFile?.write(from: buffer)
 
@@ -521,14 +616,15 @@ final class SpeechCaptureController: ObservableObject, SpeechCapturing {
     package var onLiveText: ((_ questionID: String, _ text: String) -> Void)?
 
     private var run: RecordingRun?
+    private var transcription: Task<Void, Never>?
     /// One shared capture for the whole interview: a fresh AVCaptureSession
     /// per question made every recording after the first deliver silence.
     private let capture = MicCapture()
-    private var configuredDeviceUID: String?
     /// A prepared dictation pipeline kept for the next recording, so a Space
     /// press starts instantly instead of paying the model warm-up.
     private var warmPipeline: DictationPipeline?
     private var warmingPipeline = false
+    private var cleanedUp = false
     private var elapsedTimer: Timer?
     private var startedAt: Date?
     private var recorderID = 0
@@ -547,7 +643,10 @@ final class SpeechCaptureController: ObservableObject, SpeechCapturing {
     private let sessionID: UUID
     private let locale = Locale(identifier: "ru-RU")
 
-    init(store: SessionStore, sessionID: UUID) {
+    private let discover: () -> [SpeechDevice]
+
+    init(store: SessionStore, sessionID: UUID, discover: (() -> [SpeechDevice])? = nil) {
+        self.discover = discover ?? Self.systemDevices
         self.store = store
         self.sessionID = sessionID
         refreshDevices()
@@ -555,19 +654,23 @@ final class SpeechCaptureController: ObservableObject, SpeechCapturing {
 
     // MARK: devices
 
-    package func refreshDevices() {
+    private static func systemDevices() -> [SpeechDevice] {
         let found = AVCaptureDevice.DiscoverySession(
             deviceTypes: [.microphone], mediaType: .audio, position: .unspecified).devices
         let defaultDevice = AVCaptureDevice.default(for: .audio)
-        devices = found.map { device in
+        return found.map { device in
             SpeechDevice(
                 uid: device.uniqueID, name: device.localizedName,
                 isDefault: device.uniqueID == defaultDevice?.uniqueID)
         }
+    }
+
+    package func refreshDevices() {
+        devices = discover()
         let resolved = resolveDeviceUID(
             stored: persistedDeviceUID,
             availableDevices: devices.map { ($0.uid, $0.name, $0.isDefault) })
-        selectedDeviceUID = resolved?.uid ?? defaultDevice?.uniqueID
+        selectedDeviceUID = resolved?.uid
     }
 
     func select(deviceUID: String) {
@@ -585,23 +688,12 @@ final class SpeechCaptureController: ObservableObject, SpeechCapturing {
         try? store.saveDraft(draft)
     }
 
-    private func selectedDevice() -> AVCaptureDevice? {
-        if let uid = selectedDeviceUID,
-           let device = AVCaptureDevice.DiscoverySession(
-               deviceTypes: [.microphone], mediaType: .audio, position: .unspecified)
-               .devices.first(where: { $0.uniqueID == uid }) {
-            return device
-        }
-        return AVCaptureDevice.default(for: .audio)
-    }
-
     // MARK: recording lifecycle
 
     /// A new recording can start whenever nothing is running.
     var canRecord: Bool { !phase.isBusy && !launchingRecording && run == nil }
 
     package func startRecording(questionID: String) {
-        speechDebugLog.line("start recording attempt for \(questionID): phase=\(String(describing: phase)) busy=\(phase.isBusy)")
         guard canRecord else { return }
         launchingRecording = true
         let attemptID = UUID()
@@ -618,11 +710,9 @@ final class SpeechCaptureController: ObservableObject, SpeechCapturing {
     /// A Space press during the asynchronous startup queues the stop.
     package func requestStopForCurrentAttempt() {
         guard launchingRecording, case .starting = phase else {
-            speechDebugLog.line("queued stop ignored: nothing launching")
             return
         }
         queuedStopForLaunch.enqueue()
-        speechDebugLog.line("stop queued for the starting attempt")
     }
 
     private func beginRecording(questionID: String, attemptID: UUID) async {
@@ -647,11 +737,6 @@ final class SpeechCaptureController: ObservableObject, SpeechCapturing {
             phase = .failed(reason: SpeechFailure.permissionDenied.message)
             return
         }
-        guard let device = selectedDevice() else {
-            phase = .failed(reason: SpeechFailure.deviceUnavailable.message)
-            return
-        }
-
         // A pipeline warmed right after the previous recording starts serving
         // this press instantly; otherwise prepare one here (slower).
         let pipeline: DictationPipeline?
@@ -659,46 +744,55 @@ final class SpeechCaptureController: ObservableObject, SpeechCapturing {
             warmPipeline = nil
             pipeline = warm
         } else {
-            do {
-                pipeline = try await DictationPipeline(locale: locale)
-            } catch {
-                pipeline = nil // file fallback still records and transcribes
-            }
+            pipeline = await DictationPipeline.prepare(locale: locale)
         }
-        guard launchAttemptID == attemptID else { return }
+        guard launchAttemptID == attemptID else {
+            pipeline?.cancel()
+            return
+        }
 
+        // The default input may have changed while preparing dictation.
+        refreshDevices()
+        guard let uid = selectedDeviceUID ?? AVCaptureDevice.default(for: .audio)?.uniqueID else {
+            pipeline?.cancel()
+            phase = .failed(reason: SpeechFailure.deviceUnavailable.message)
+            return
+        }
         recorderID += 1
         let token = CaptureToken(questionID: questionID, recordingID: recorderID)
         let directory = store.sessionDirectory(sessionID).appendingPathComponent("audio")
         try? AtomicFile.ensureDirectory(directory)
-        let url = directory.appendingPathComponent("\(questionID)-\(recorderID).caf")
+        let url = directory.appendingPathComponent("\(UUID().uuidString).caf")
 
         let newRun = RecordingRun(token: token, audioURL: url)
-        newRun.onLevel = { [weak self] level in
-            Task { @MainActor [weak self] in self?.meterLevel = level }
-        }
-        do {
-            // Bind the shared capture to the selected device (rebinds only on
-            // a device change) and start the buffer flow.
-            speechDebugLog.line("configure shared capture for \(device.localizedName)")
-            try capture.configure(device: device)
-            configuredDeviceUID = device.uniqueID
-            capture.onBuffer = { [weak newRun] buffer, format in
-                newRun?.handle(buffer: buffer, format: format)
+        newRun.onLevel = { [weak self, weak newRun] level in
+            Task { @MainActor [weak self, weak newRun] in
+                guard let self, let newRun, self.run === newRun, self.phase.isRecording else { return }
+                self.meterLevel = level
             }
-            capture.onError = { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.failCurrentRun(reason: SpeechFailure.unsupportedFormat.message)
-                }
-            }
-            try capture.run()
-        } catch {
-            phase = .failed(reason: SpeechFailure.deviceUnavailable.message)
-            return
         }
         newRun.start(pipeline: pipeline)
         run = newRun
+        let startup = capture.start(newRun, deviceUID: uid) { [weak self, weak newRun] error in
+            let reason = (error as? SpeechFailure)?.message ?? SpeechFailure.unsupportedFormat.message
+            Task { @MainActor [weak self, weak newRun] in
+                guard let self, let newRun, self.run === newRun else { return }
+                if self.launchAttemptID == attemptID {
+                    self.launchAttemptID = nil
+                    self.launchingRecording = false
+                    self.finishFailedRun(newRun, reason: reason)
+                } else {
+                    self.failCurrentRun(reason: reason)
+                }
+            }
+        }
+        let started = await MicCapture.didStart(startup)
+        guard launchAttemptID == attemptID, run === newRun else { return }
+        guard started else {
+            finishFailedRun(newRun, reason: SpeechFailure.deviceUnavailable.message)
+            return
+        }
+        newRun.health.started()
         startedAt = Date()
         lastElapsed = 0
         phase = .recording(elapsed: 0)
@@ -708,35 +802,46 @@ final class SpeechCaptureController: ObservableObject, SpeechCapturing {
         }
     }
 
-    package func stopRecording() {
-        guard case .recording = phase, let current = run else { return }
+    /// Stop accepting samples *before* changing the visible microphone state.
+    private func stopInput() {
         elapsedTimer?.invalidate()
         elapsedTimer = nil
+        capture.stop()
+        run?.stop()
         meterLevel = 0
+    }
+
+    package func stopRecording() {
+        guard case .recording = phase, let current = run else { return }
+        stopInput()
+        guard current.health.hasSamples, !current.health.stalled() else {
+            finishFailedRun(current, reason: SpeechFailure.deviceUnavailable.message)
+            return
+        }
         phase = .transcribing
-        Task {
+        transcription = Task {
             let outcome = await current.finish()
-            await MainActor.run {
-                guard self.run === current else { return }
-                // The finished run must release its slot, or every later
-                // start dies in the single-writer guard.
-                self.run = nil
-                self.recordingQuestionID = nil
-                self.liveVolatile = ""
+            guard self.run === current, !Task.isCancelled else { return }
+            self.transcription = nil
+            self.run = nil
+            self.recordingQuestionID = nil
+            self.liveVolatile = ""
+            if !outcome.failed {
                 self.onTranscript?(current.token.questionID, outcome.text, outcome.engine)
-                if TranscriptCleaner.clean(outcome.text).isEmpty {
-                    self.phase = .failed(reason: SpeechFailure.silent.message)
-                } else {
-                    self.phase = .done(engine: outcome.engine)
-                }
-                self.ensureWarmPipeline()
             }
+            if outcome.failed {
+                self.phase = .failed(reason: SpeechFailure.engineError("audio could not be transcribed").message)
+            } else if TranscriptCleaner.clean(outcome.text).isEmpty {
+                self.phase = .failed(reason: SpeechFailure.silent.message)
+            } else {
+                self.phase = .done(engine: outcome.engine)
+            }
+            if !self.cleanedUp { self.ensureWarmPipeline() }
         }
     }
 
     /// Stops and releases a live run after the capture layer reports a format
-    /// or device error. Keep the controller busy until the speech pipeline has
-    /// finished so Space cannot start a second run over the first one.
+    /// or device error. Late callbacks are scoped to their recording.
     private func failCurrentRun(reason: String) {
         switch captureFailureRoute(phase: phase, hasActiveRun: run != nil) {
         case .ignore:
@@ -755,58 +860,35 @@ final class SpeechCaptureController: ObservableObject, SpeechCapturing {
     }
 
     private func finishFailedRun(_ current: RecordingRun, reason: String) {
-        current.stop()
-        capture.stop()
-        elapsedTimer?.invalidate()
-        elapsedTimer = nil
-        meterLevel = 0
-        phase = .transcribing
-        Task {
-            _ = await current.finish()
-            await MainActor.run {
-                guard self.run === current else { return }
-                self.run = nil
-                self.recordingQuestionID = nil
-                self.liveVolatile = ""
-                self.phase = .failed(reason: reason)
-                self.ensureWarmPipeline()
-            }
-        }
+        stopInput()
+        run = nil
+        current.discard()
+        recordingQuestionID = nil
+        liveVolatile = ""
+        phase = .failed(reason: reason)
+        ensureWarmPipeline()
     }
 
-    /// Abort without a transcript; the draft stays as it was.
+    /// Abort without recognizing a discarded take or retaining its audio.
     package func cancelRecording() {
         queuedStopForLaunch.clear()
-        guard let current = run else {
-            launchAttemptID = nil
-            launchingRecording = false
-            phase = .idle
-            recordingQuestionID = nil
-            liveVolatile = ""
-            return
-        }
-        elapsedTimer?.invalidate()
-        elapsedTimer = nil
-        meterLevel = 0
-        Task {
-            _ = await current.finish()
-            await MainActor.run {
-                self.run = nil
-                self.phase = .idle
-                self.recordingQuestionID = nil
-                self.liveVolatile = ""
-            }
-        }
+        launchAttemptID = nil
+        launchingRecording = false
+        stopInput()
+        transcription?.cancel()
+        transcription = nil
+        run?.discard()
+        run = nil
+        recordingQuestionID = nil
+        liveVolatile = ""
+        phase = .idle
     }
 
     package func endRunCleanup() {
-        if case .recording = phase {
-            run?.stop()
-        }
-        capture.stop()
-        elapsedTimer?.invalidate()
-        elapsedTimer = nil
-        meterLevel = 0
+        cleanedUp = true
+        stopInput()
+        warmPipeline?.cancel()
+        warmPipeline = nil
     }
 
     /// Called when the session window opens.
@@ -817,12 +899,12 @@ final class SpeechCaptureController: ObservableObject, SpeechCapturing {
     /// Prepares a dictation pipeline in the background so the next Space
     /// press starts recording with zero warm-up delay.
     private func ensureWarmPipeline() {
-        guard warmPipeline == nil, !warmingPipeline else { return }
+        guard !cleanedUp, warmPipeline == nil, !warmingPipeline else { return }
         warmingPipeline = true
         Task {
-            let pipeline = try? await DictationPipeline(locale: locale)
+            let pipeline = await DictationPipeline.prepare(locale: locale)
             await MainActor.run {
-                warmPipeline = pipeline
+                if cleanedUp { pipeline?.cancel() } else { warmPipeline = pipeline }
                 warmingPipeline = false
             }
         }
@@ -836,6 +918,10 @@ final class SpeechCaptureController: ObservableObject, SpeechCapturing {
                 let seconds = Int(Date().timeIntervalSince(startedAt))
                 self.lastElapsed = seconds
                 if case .recording = self.phase {
+                    if self.run?.health.stalled() == true {
+                        self.failCurrentRun(reason: SpeechFailure.deviceUnavailable.message)
+                        return
+                    }
                     self.phase = .recording(elapsed: seconds)
                     if let run = self.run {
                         let live = Self.cleanVolatile(run.currentVolatile())

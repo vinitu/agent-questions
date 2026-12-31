@@ -14,7 +14,7 @@ make run
 swift run agent-questions --help
 ```
 
-`make check` builds both products, runs the core test runner (152 checks) and the app state-machine/keyboard runner (229 checks), validates the shared agent skill contract, exercises the CLI, runs a hermetic CLI integration suite (`scripts/integration-test.sh`: LaunchServices attachment, stale-app rejection, cancellation during attachment, stub-app round trips, timeout, cancel, second-writer and closed-draft recovery in a temporary store via `$AGENT_QUESTIONS_STORE_DIR`) and verifies the signature of `dist/Agent Questions.app`.
+`make check` builds both products, runs the core, app state machine, AppKit keyboard and capture tests, validates the shared agent skill contract, exercises the CLI, runs a hermetic CLI integration suite (`scripts/integration-test.sh`: LaunchServices attachment, stale-app rejection, cancellation during attachment, stub-app round trips, timeout, cancel, second-writer and closed-draft recovery in a temporary store via `$AGENT_QUESTIONS_STORE_DIR`) and verifies the signature of `dist/Agent Questions.app`.
 
 The version comes from git, not from the sources: CI tags every merge into `dev` (`vX.Y.Z`), `make app` writes `git describe --tags` without the `v` into the app's `CFBundleShortVersionString`, and `agent-questions --version` prints the version of the app it would launch. `make version` shows the value a build would use.
 
@@ -53,15 +53,15 @@ agent-questions status <session-id>
 
 - `run` validates the input (schema version 1, `ru-RU`, unique non-empty question ids, size limits), creates the session, records the output destination in the session state, opens the signed app with `--session <id>` and waits. On submission it writes the result atomically to the output path — exactly once; an existing output file is never overwritten.
 - `resume` finds a session by id and waits on its original output destination, even if the first launcher was interrupted or timed out. If an unfinished session has no live app holder, it reopens the signed app for that session; if the app is still open, it waits on the existing session. Only one CLI waiter can hold a session at a time.
-- `status` prints one machine-readable JSON line: `session_id`, `state` (`waiting`, `drafting`, `submitted`, `partial`), `result_status`, `output_path`, `holder_pid`.
+- `status` prints one machine-readable JSON line: `session_id`, `state` (`waiting`, `drafting`, `submitted`, `partial`), `result_status`, `output_path`, `output_ready` and `holder_pid`. The app publishes `drafting` only once the draft has loaded. A `submitted` or `partial` session has an internal result. Wait for CLI success or `output_ready: true` before reading the destination. This flag compares the delivered result with the validated session result.
 
-Exit codes: `0` success; `64` bad arguments; `65` invalid input; `66` unknown session or missing input file; `69` app missing or failed to launch; `70` internal error; `73` session exists, is held by another writer, or the output file already exists; `74` write failure; `75` the wait timed out; `130` cancelled by signal.
+Exit codes: `0` success; `64` bad arguments; `65` invalid input; `66` unknown session or missing input file; `69` app missing or failed to launch; `70` internal error; `73` session exists, is held by another writer, or the output file already exists; `74` write failure; `75` the interview closed without submitting or the wait timed out; `130` cancelled by signal.
 
-Recoverability: a cancelled or timed-out wait leaves the session and its draft resumable and produces no output file. A launch failure removes the empty session so the id is reusable. `run` on an existing session id refuses with `73`; use `resume` or `status`. A second writer cannot take a live session: holder pids are recorded in lock files and dead-pid locks are reclaimed automatically.
+Closing the interview releases the waiter and saves the draft. After cancellation, timeout or closure, use `resume` with the same ID. If delivery fails, restore access to the original destination and available disk space, then resume. Preserve any different file at that path. An empty failed launch can be retried after cleanup. The CLI and app use an exclusive file lock for ownership and a separate readiness marker. A PID file alone is treated as stale. Close older versions before upgrading the app and CLI together.
 
 ## Interview App
 
-One window, built for the fewest keys: the list of questions on the left, the selected question and its answer on the right. Each row shows a status icon and a preview of the answer; the last row, `Send`, shows a quiet send placeholder instead of a review list, and Enter there sends the batch. Clicking a row selects it. The design is in [docs/interview-mockup.html](docs/interview-mockup.html).
+One window, built for the fewest keys: the list of questions on the left, the selected question and its answer on the right. Each row shows a status icon and a preview of the answer; the last row, `Send`, lists links to the remaining unanswered questions, and Enter there sends the batch. Clicking a row selects it. The design is in [docs/interview-mockup.html](docs/interview-mockup.html).
 
 The microphone opens by itself on a question that has no answer yet and no answer buttons, and the live transcript shows while you speak. A question with buttons waits for a number key or Space, so the room is not recorded as its answer. Then:
 
@@ -69,14 +69,16 @@ The microphone opens by itself on a question that has no answer yet and no answe
 |---|---|
 | Enter | Keep what was said and go to the next question. On the `Send` row: send. |
 | Space | Pause the microphone (keeps what was said) or open it again. |
-| 1…6 | Press an answer button: the label becomes the answer, the next question opens. |
+| 1…6 | Select a numbered option and advance. Digits without a matching button start a text answer. |
 | Any letter | Start typing; the answer field opens with that letter. |
 | Backspace | Withdraw the question (only when the agent allowed it); again to bring it back. |
 | Escape | Drop the current take. In the answer field: leave the field. |
 | Up/Down | Select a row. |
 | Command-Return | Send from anywhere. |
 
-The footer always shows the keys that work right now and `Send N/M ⌘↩`. Sending with open questions is allowed: they arrive as `unanswered` and the status is `partial`. Drafts autosave. Closing or quitting keeps a resumable draft and writes no result. A launch without a session does not leave an idle window; `resume` reopens an unfinished session when no live interview holds it.
+Pressing Space during transcription of the previous question queues the microphone for the selected question. Space again cancels the request. Clicking a live transcript opens the editor after the final words arrive. If a recording fails, the app keeps the previous text and flags that question for review. Retry, edit, choose a button or press Enter to keep the displayed answer or leave it unanswered. Moving away preserves the warning, including after reopening the draft. Closing during a recording waits for the final words and their save. A failed close keeps the interview available for correction.
+
+The footer shows the available keys and `Send N/M ⌘↩`. During submission it shows progress and disables repeat sends. Sending with open questions is allowed: they arrive as `unanswered` and the status is `partial`. Drafts autosave. Closing or quitting keeps a resumable draft and writes no result. A launch without a session does not leave an idle window; `resume` reopens an unfinished session when no live interview holds it.
 
 To keep the microphone closed until you press Space:
 
@@ -142,7 +144,7 @@ tell application id "com.vinitu.agentquestions"
 end tell
 ```
 
-Read-only properties: `session id`, `selected row` (one-based; `question count + 1` is the `Send` row), `question count`, `current question id`, `interview state` (`ready`, `starting`, `recording`, `transcribing`, `answered`, `withdrawn`, `failed`, `editing`, `review`, `sending`), `answer text`, `is recording`, `all decided` and `auto listen`. Query answer text only when needed for local debugging; do not put real transcripts into logs. `scripts/scripting-check.sh` drives the dictionary against a synthetic session through the waiting CLI. It turns `AutoListen` off for its run and restores it afterwards; it opens the interview on your desktop and needs the keyboard untouched while it runs (~20 s).
+Read-only properties: `session id`, `selected row` (one-based; `question count + 1` is the `Send` row), `question count`, `current question id`, `interview state` (`ready`, `starting`, `recording`, `transcribing`, `answered`, `withdrawn`, `failed`, `editing`, `review`, `sending`), `answer text`, `is recording`, `all decided` and `auto listen`. Query answer text only when needed for local debugging; do not put real transcripts into logs. `scripts/scripting-check.sh` drives the dictionary against a synthetic session through the waiting CLI. It uses a private temporary store and disables auto-listening for that launch only. It refuses to run during an existing interview. Otherwise, it opens a synthetic interview on your desktop. Leave its keyboard focus undisturbed until the check finishes.
 
 ## Review
 

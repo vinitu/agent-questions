@@ -174,6 +174,9 @@ func testStoreSummariesAndRecoveryEdges() throws {
                   "directory scan keeps only UUID directories")
 
     store.removeWaitingSession(second)
+    Harness.check(store.sessionExists(second), "launch cleanup preserves unreadable drafts")
+    try store.saveDraft(SessionDraft(sessionID: second))
+    store.removeWaitingSession(second)
     Harness.check(!store.sessionExists(second), "failed launch cleanup removes waiting session")
     firstRecord.state = .drafting
     try store.updateRecord(firstRecord)
@@ -267,9 +270,9 @@ func testLockParsingEdges() throws {
     }
     let own = Data("\(ProcessInfo.processInfo.processIdentifier)\n".utf8)
     try own.write(to: lock.fileURL)
-    Harness.check(lock.liveHolder() == ProcessInfo.processInfo.processIdentifier,
-                  "current pid is a live holder")
-    Harness.check(lock.releaseIfMine(), "owned lock releases")
+    Harness.check(lock.liveHolder() == nil, "reused PID without a guard is stale")
+    Harness.check(!lock.releaseIfMine(), "a matching PID alone does not grant ownership")
+    try FileManager.default.removeItem(at: lock.fileURL)
     Harness.check(!lock.releaseIfMine(), "missing lock is not owned")
 
     try lock.acquire()
@@ -278,4 +281,117 @@ func testLockParsingEdges() throws {
         Harness.check(false, "live lock acquired twice")
     } catch { Harness.check(true, "") }
     Harness.check(lock.releaseIfMine(), "acquired lock releases")
+}
+
+func testConcurrentSessionWriters() throws {
+    let temp = makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: temp) }
+    let store = SessionStore(root: temp)
+    let input = makeInput([makeQuestion()])
+    let attempts = 16
+    let contenders = (0..<attempts).map { _ in store.appLock(input.sessionID) }
+    let output = temp.appendingPathComponent("shared.json")
+    let mutex = NSLock()
+    nonisolated(unsafe) var created = 0
+    nonisolated(unsafe) var acquired = 0
+    nonisolated(unsafe) var published = 0
+    nonisolated(unsafe) var unexpected = 0
+
+    DispatchQueue.concurrentPerform(iterations: attempts) { i in
+        do {
+            _ = try store.createSession(input: input, inputPath: "fixture", outputPath: output.path)
+            mutex.withLock { created += 1 }
+        } catch SessionError.sessionAlreadyExists {} catch { mutex.withLock { unexpected += 1 } }
+    }
+    DispatchQueue.concurrentPerform(iterations: attempts) { i in
+        do {
+            try contenders[i].acquire()
+            mutex.withLock { acquired += 1 }
+        } catch SessionError.sessionBusy {} catch { mutex.withLock { unexpected += 1 } }
+        do {
+            try AtomicFile.write(Data("answer-\(i)".utf8), to: output, replace: false)
+            mutex.withLock { published += 1 }
+        } catch SessionError.outputExists {} catch { mutex.withLock { unexpected += 1 } }
+    }
+    Harness.check(created == 1 && acquired == 1 && published == 1 && unexpected == 0,
+                  "one creator, one lock owner and one publisher under contention")
+    Harness.check(!store.appLock(input.sessionID).releaseIfMine(), "another instance cannot release the owner")
+    // Even a missing PID marker must not open the guard to a second writer.
+    try FileManager.default.removeItem(at: contenders[0].fileURL)
+    let other = store.appLock(input.sessionID)
+    do {
+        try other.acquire()
+        Harness.check(false, "flock must remain held until release")
+    } catch SessionError.sessionBusy { Harness.check(true, "guard held") }
+    for lock in contenders { lock.releaseIfMine() }
+    try other.acquire()
+    Harness.check(other.releaseIfMine(), "lock can be acquired after release")
+
+    try AtomicFile.writeJSON(SessionDraft(sessionID: UUID()), to: store.draftURL(input.sessionID))
+    do {
+        _ = try store.loadDraft(input.sessionID)
+        Harness.check(false, "foreign draft must not be used")
+    } catch SessionError.storeError { Harness.check(true, "foreign draft rejected") }
+}
+
+func testPublicationAndDelivery() throws {
+    let root = makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = SessionStore(root: root)
+    let id = UUID(), otherID = UUID()
+    let destination = root.appendingPathComponent(String(repeating: "x", count: 224) + ".json")
+    let input = makeStoreInput(id)
+    try FileManager.default.createDirectory(at: store.sessionDirectory(id), withIntermediateDirectories: false)
+    _ = try store.createSession(input: input, inputPath: "fixture", outputPath: destination.path)
+    Harness.check(try store.loadInput(id) == input, "retry over an empty legacy directory")
+    let app = store.appLock(id)
+    try Data("\(getpid())".utf8).write(to: app.fileURL)
+    try Data("\(getpid())".utf8).write(to: app.fileURL.appendingPathExtension("ready"))
+    Harness.check(app.readyHolder() == nil, "stale PID and ready markers are insufficient")
+    try app.acquire()
+    store.removeWaitingSession(id)
+    Harness.check(store.sessionExists(id) && app.liveHolder() == getpid() && app.readyHolder() == nil,
+                  "a starting interview survives cleanup without signalling readiness")
+    try app.markReady()
+    Harness.check(store.appLock(id).readyHolder() == getpid(), "readiness visible to a second observer")
+    Harness.check(app.releaseIfMine() && app.readyHolder() == nil, "release clears readiness")
+    let waiter = store.waitLock(id)
+    try waiter.acquire()
+    store.removeWaitingSession(id)
+    Harness.check(store.sessionExists(id), "launch failure cannot remove a new waiter's session")
+    waiter.releaseIfMine()
+
+    let result = SessionResult(schemaVersion: 1, sessionID: id, status: .submitted,
+        items: [ResultItem(question: input.questions[0], answerState: .answered, answerText: "test")])
+    try store.commitResult(result)
+    let record = try store.loadRecord(id)
+    Harness.check(!store.outputReady(record), "internal commit alone is not delivery")
+    for url in [store.inputURL(id), store.recordURL(id), store.resultURL(id)] {
+        let original = try Data(contentsOf: url)
+        for (field, value) in [("session_id", otherID.uuidString as Any), ("schema_version", 42 as Any)] {
+            var object = try JSONSerialization.jsonObject(with: original) as! [String: Any]
+            object[field] = value
+            try JSONSerialization.data(withJSONObject: object).write(to: url)
+            Harness.check((try? store.exportResult(of: record, to: destination)) == nil
+                && !FileManager.default.fileExists(atPath: destination.path), "reject \(field) in \(url.lastPathComponent)")
+            try original.write(to: url)
+        }
+    }
+    var wrong = record
+    wrong.resultStatus = .partial
+    try AtomicFile.writeJSON(wrong, to: store.recordURL(id))
+    Harness.check((try? store.exportResult(of: wrong, to: destination)) == nil, "status must match")
+    try AtomicFile.writeJSON(record, to: store.recordURL(id))
+    _ = try store.exportResult(of: record, to: destination)
+    Harness.check(store.outputReady(record), "long valid destination name delivers successfully")
+    try Data("{}".utf8).write(to: destination)
+    Harness.check(!store.outputReady(record), "a different file cannot signal delivery")
+    try app.acquire()
+    try FileManager.default.moveItem(at: store.sessionDirectory(id), to: store.sessionDirectory(otherID))
+    _ = try store.createSession(input: input, inputPath: "new", outputPath: "new")
+    let replacement = store.appLock(id)
+    try replacement.acquire()
+    Harness.check(!app.releaseIfMine() && replacement.liveHolder() == getpid(),
+                  "retired guard cannot release the replacement directory")
+    replacement.releaseIfMine()
 }

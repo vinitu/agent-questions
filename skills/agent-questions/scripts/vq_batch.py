@@ -19,6 +19,7 @@ import os
 import sys
 import tempfile
 import uuid
+import unicodedata
 from pathlib import Path
 
 SCHEMA_VERSION = 1
@@ -26,7 +27,8 @@ LOCALE = "ru-RU"
 MAX_QUESTIONS = 200
 MAX_CHOICES = 4
 MAX_LABEL_BYTES = 2_000
-MAX_TITLE_CHARS = 60
+MAX_INPUT_BYTES = 512_000
+FIELD_BYTES = {"id": 2000, "title": 200, "prompt": 10000, "context": 10000, "source_ref": 2000}
 QUESTION_KEYS = {"id", "title", "prompt", "context", "choices", "source_ref", "yes", "no", "withdraw"}
 RESERVED_CHOICE_IDS = {"yes", "no"}
 
@@ -44,6 +46,8 @@ def text_field(raw, key, index, required=False):
         return None
     if not isinstance(value, str) or not value.strip():
         fail(f"question {index}: '{key}' must be a nonblank string")
+    if len(value.strip().encode("utf-8")) > FIELD_BYTES[key]:
+        fail(f"question {index}: '{key}' exceeds {FIELD_BYTES[key]} bytes")
     return value.strip()
 
 
@@ -60,16 +64,21 @@ def build_choices(raw, index):
         if isinstance(item, str):
             choice = {"id": f"c{number}", "label": item.strip()}
         elif isinstance(item, dict) and set(item) == {"id", "label"}:
-            choice = {"id": str(item["id"]).strip(), "label": str(item["label"]).strip()}
+            if not all(isinstance(item[k], str) for k in ("id", "label")):
+                fail(f"question {index}: choice id and label must be strings")
+            choice = {"id": item["id"].strip(), "label": item["label"].strip()}
         else:
             fail(f"question {index}: a choice is a string or an object with id and label")
         if not choice["id"] or not choice["label"]:
             fail(f"question {index}: a choice has an empty id or label")
-        if choice["id"] in seen:
+        if len(choice["id"].encode()) > 500 or len(choice["label"].encode()) > MAX_LABEL_BYTES:
+            fail(f"question {index}: choice id or label too long")
+        normalized = unicodedata.normalize("NFC", choice["id"])
+        if normalized in seen:
             fail(f"question {index}: choice id '{choice['id']}' appears twice")
         if choice["id"] in RESERVED_CHOICE_IDS and raw.get(choice["id"]) is not None:
             fail(f"question {index}: the choice id '{choice['id']}' is taken by the {choice['id']} button")
-        seen.add(choice["id"])
+        seen.add(normalized)
         built.append(choice)
     return built
 
@@ -83,9 +92,6 @@ def build_question(index, raw):
     question = {"id": text_field(raw, "id", index) or f"q{index:02d}"}
     title = text_field(raw, "title", index)
     if title:
-        if len(title) > MAX_TITLE_CHARS:
-            fail(f"question {index}: the title is {len(title)} characters; "
-                 f"keep it under {MAX_TITLE_CHARS}, 40 is better")
         question["title"] = title
     question["prompt"] = text_field(raw, "prompt", index, required=True)
     context = text_field(raw, "context", index)
@@ -145,24 +151,24 @@ def prepare(args):
         fail(f"at most {MAX_QUESTIONS} questions in one batch")
 
     questions = [build_question(number, item) for number, item in enumerate(raw, start=1)]
-    ids = [question["id"] for question in questions]
+    ids = [unicodedata.normalize("NFC", q["id"]) for q in questions]
     if len(ids) != len(set(ids)):
         fail("question ids must be unique")
-
-    if args.dir:
-        directory = Path(args.dir)
-        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    else:
-        directory = Path(tempfile.mkdtemp(prefix="agent-questions.", dir=os.environ.get("TMPDIR") or None))
-    os.chmod(directory, 0o700)
-    input_path, output_path = directory / "input.json", directory / "answers.json"
-    if output_path.exists():
-        fail("answers.json already exists in that directory; use a new one")
 
     session_id = str(uuid.uuid4())
     payload = {"schema_version": SCHEMA_VERSION, "session_id": session_id,
                "locale": LOCALE, "questions": questions}
-    write_private(input_path, json.dumps(payload, ensure_ascii=False, indent=2))
+    serialized = json.dumps(payload, ensure_ascii=False, indent=2)
+    if len(serialized.encode("utf-8")) > MAX_INPUT_BYTES:
+        fail(f"the encoded batch exceeds {MAX_INPUT_BYTES} bytes")
+    if args.dir:
+        directory = Path(args.dir)
+        # Exclusive creation also rejects symlinks. Never chmod a caller's directory.
+        directory.mkdir(parents=True, exist_ok=False, mode=0o700)
+    else:
+        directory = Path(tempfile.mkdtemp(prefix="agent-questions.", dir=os.environ.get("TMPDIR") or None))
+    input_path, output_path = directory / "input.json", directory / "answers.json"
+    write_private(input_path, serialized)
     print(json.dumps({"dir": str(directory), "session_id": session_id,
                       "input": str(input_path), "output": str(output_path),
                       "questions": len(questions)}, ensure_ascii=False))
@@ -170,20 +176,15 @@ def prepare(args):
 
 def summarize(args):
     directory = Path(args.dir)
-    try:
-        source = json.loads((directory / "input.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        fail(f"cannot read input.json: {error}")
-    answers_path = directory / "answers.json"
-    if not answers_path.exists():
-        fail("answers.json does not exist: the interview was not sent yet")
-    try:
-        result = json.loads(answers_path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as error:
-        fail(f"answers.json is not valid JSON: {error}", 3)
-
-    if result.get("schema_version") != SCHEMA_VERSION:
-        fail("the result has an unsupported schema_version", 3)
+    source = json.loads((directory / "input.json").read_text(encoding="utf-8"))
+    result = json.loads((directory / "answers.json").read_text(encoding="utf-8"))
+    for data in (source, result):
+        if (not isinstance(data, dict) or type(data.get("schema_version")) is not int
+                or data["schema_version"] != SCHEMA_VERSION):
+            fail("expected a schema version 1 object", 3)
+    if (source.get("locale") != LOCALE or not isinstance(source.get("questions"), list)
+            or not source["questions"] or not all(isinstance(q, dict) for q in source["questions"])):
+        fail("invalid source questions", 3)
     if not same_session(result.get("session_id"), source.get("session_id")):
         fail("the result belongs to another session", 3)
     status = result.get("status")
@@ -192,20 +193,32 @@ def summarize(args):
     items = result.get("items")
     if not isinstance(items, list):
         fail("the result has no items", 3)
-    expected = [question["id"] for question in source["questions"]]
-    if [item.get("question", {}).get("id") for item in items] != expected:
-        fail("the result items do not keep the input question ids and order", 3)
+    questions = source["questions"]
+    if len(items) != len(questions):
+        fail("the result has the wrong number of questions", 3)
 
     counts = {"answered": 0, "withdrawn": 0, "skipped": 0, "unanswered": 0}
     summary = []
-    for item in items:
+    for question, item in zip(questions, items):
+        if not isinstance(item, dict) or item.get("question") != question:
+            fail("the result must preserve the original questions and order", 3)
         state = item.get("answer_state")
-        if state not in counts:
+        if not isinstance(state, str) or state not in counts:
             fail(f"unknown answer_state {state!r}", 3)
         text = item.get("answer_text")
-        if (text is not None) != (state == "answered"):
+        if "answer_text" not in item or (text is not None) != (state == "answered"):
             fail("answer_text must be present exactly for answered items", 3)
-        question = item["question"]
+        if state == "answered" and (not isinstance(text, str) or not text.strip()):
+            fail("an answer must have nonblank text", 3)
+        if "choice_id" in item:
+            buttons = {c["id"]: c["label"] for c in question.get("choices", [])}
+            for key in ("yes", "no"):
+                if key in question:
+                    buttons[key] = key.title() if question[key] is True else question[key]
+            choice = item["choice_id"]
+            if (state != "answered" or not isinstance(choice, str)
+                    or buttons.get(choice) != text):
+                fail("choice_id does not match the original button and answer", 3)
         if state == "withdrawn" and question.get("withdraw") is not True:
             fail(f"question {question.get('id')!r} was withdrawn but does not allow it", 3)
         counts[state] += 1
@@ -216,6 +229,11 @@ def summarize(args):
         if question.get("source_ref"):
             entry["source_ref"] = question["source_ref"]
         summary.append(entry)
+    # Match the CLI's read-only compatibility with older completed batches.
+    if status == "submitted" and counts["unanswered"]:
+        status = "partial"
+    if status == "partial" and not counts["unanswered"]:
+        fail("the result status does not match the unanswered questions", 3)
     print(json.dumps({"status": status, "counts": counts, "items": summary},
                      ensure_ascii=False, indent=2))
 
@@ -231,7 +249,10 @@ def main():
     summarize_parser.add_argument("dir")
     summarize_parser.set_defaults(run=summarize)
     args = parser.parse_args()
-    args.run(args)
+    try:
+        args.run(args)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:
+        fail(f"invalid or unreadable batch ({type(error).__name__})", 3 if args.command == "summarize" else 2)
 
 
 if __name__ == "__main__":

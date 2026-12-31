@@ -107,6 +107,8 @@ public struct DraftEntry: Codable, Equatable, Sendable {
     public var audioFile: String?
     /// The answer button the user pressed (`yes`, `no` or a choice id).
     public var choiceID: String?
+    /// A failed take must be reviewed even after closing and reopening.
+    public var needsReview: Bool?
 
     public init(state: DraftEntryState, text: String?, updatedAtUnix: Double,
                 audioFile: String? = nil, choiceID: String? = nil) {
@@ -123,6 +125,7 @@ public struct DraftEntry: Codable, Equatable, Sendable {
         case updatedAtUnix = "updated_at_unix"
         case audioFile = "audio_file"
         case choiceID = "choice_id"
+        case needsReview = "needs_review"
     }
 }
 
@@ -152,44 +155,97 @@ public struct SessionDraft: Codable, Equatable, Sendable {
     }
 }
 
-/// Locks guard against a second writer. A lock file holds the owning pid; the
-/// holder is considered alive if that pid still exists.
-public struct SessionLock: Sendable {
+/// The PID file is for discovery (including older launchers). The adjacent
+/// guard has a stable inode and stays exclusively locked until release or exit.
+public final class SessionLock: @unchecked Sendable {
     let fileURL: URL
+    private let mutex = NSLock()
+    private var descriptor: Int32 = -1
 
-    public init(fileURL: URL) {
-        self.fileURL = fileURL
+    public init(fileURL: URL) { self.fileURL = fileURL }
+
+    private var readyURL: URL { fileURL.appendingPathExtension("ready") }
+
+    /// The PID alone cannot prove ownership after a crash and PID reuse.
+    public func liveHolder() -> pid_t? {
+        let fd = open(fileURL.path + ".guard", O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        guard flock(fd, LOCK_SH | LOCK_NB) != 0, errno == EWOULDBLOCK else { return nil }
+        return markerPID()
     }
 
-    /// Returns the pid of a live holder, if any.
-    public func liveHolder() -> pid_t? {
-        guard let data = try? Data(contentsOf: fileURL) else { return nil }
-        let pid = parsePID(data)
-        guard let pid, processIsAlive(pid) else { return nil }
+    private func markerPID() -> pid_t? {
+        guard let data = try? Data(contentsOf: fileURL),
+              let pid = parsePID(data), processIsAlive(pid) else { return nil }
         return pid
     }
 
-    /// Takes the lock if it is free or held by a dead pid. Throws when a live
-    /// holder exists.
-    public func acquire() throws {
-        if let pid = liveHolder() {
-            throw SessionError.sessionBusy(fileURL.lastPathComponent, pid: pid)
-        }
-        let payload = Data("\(ProcessInfo.processInfo.processIdentifier)\n".utf8)
-        try AtomicFile.write(payload, to: fileURL)
+    public func readyHolder() -> pid_t? {
+        guard let pid = liveHolder(), let data = try? Data(contentsOf: readyURL),
+              parsePID(data) == pid else { return nil }
+        return pid
     }
 
-    /// Releases the lock only when this process owns it. Returns false when the
-    /// lock was taken elsewhere.
+    private func ownsCurrentGuard(_ fd: Int32) -> Bool {
+        var held = stat(), current = stat()
+        return fd >= 0 && fstat(fd, &held) == 0 && lstat(fileURL.path + ".guard", &current) == 0
+            && held.st_dev == current.st_dev && held.st_ino == current.st_ino
+    }
+
+    public func markReady() throws {
+        mutex.lock()
+        defer { mutex.unlock() }
+        guard ownsCurrentGuard(descriptor) else { throw SessionError.notTheWriter(fileURL.lastPathComponent) }
+        try AtomicFile.write(Data("\(getpid())\n".utf8), to: readyURL)
+    }
+
+    public func acquire() throws {
+        mutex.lock()
+        defer { mutex.unlock() }
+        let pid = ProcessInfo.processInfo.processIdentifier
+        guard descriptor == -1 else { throw SessionError.sessionBusy(fileURL.lastPathComponent, pid: pid) }
+        let fd = open(fileURL.path + ".guard", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw SessionError.storeError("Cannot open session lock (\(errno))") }
+        do {
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
+                if errno == EWOULDBLOCK {
+                    throw SessionError.sessionBusy(fileURL.lastPathComponent, pid: liveHolder() ?? 0)
+                }
+                throw SessionError.storeError("Cannot lock session (\(errno))")
+            }
+            guard ownsCurrentGuard(fd) else { throw SessionError.notTheWriter(fileURL.lastPathComponent) }
+            if unlink(readyURL.path) != 0 && errno != ENOENT {
+                throw SessionError.storeError("Cannot clear old readiness marker")
+            }
+            try AtomicFile.write(Data("\(pid)\n".utf8), to: fileURL)
+            descriptor = fd
+        } catch {
+            close(fd)
+            throw error
+        }
+    }
+
     @discardableResult
     public func releaseIfMine() -> Bool {
-        guard let data = try? Data(contentsOf: fileURL),
-              parsePID(data) == ProcessInfo.processInfo.processIdentifier else {
+        mutex.lock()
+        defer { mutex.unlock() }
+        guard descriptor >= 0 else { return false }
+        defer {
+            close(descriptor)
+            descriptor = -1
+        }
+        guard ownsCurrentGuard(descriptor), markerPID() == getpid() else { return false }
+        try? FileManager.default.removeItem(at: readyURL)
+        do {
+            try FileManager.default.removeItem(at: fileURL)
+            return true
+        } catch {
             return false
         }
-        try? FileManager.default.removeItem(at: fileURL)
-        return true
     }
+
+    deinit { releaseIfMine() }
 }
 
 func parsePID(_ data: Data) -> pid_t? {

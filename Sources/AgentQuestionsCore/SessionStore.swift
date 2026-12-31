@@ -7,12 +7,12 @@ import Foundation
 public enum AtomicFile {
     /// Writes `data` to `url`, replacing any previous content atomically. The
     /// file ends up readable only by the current user.
-    public static func write(_ data: Data, to url: URL, permissions: Int = 0o600) throws {
+    public static func write(_ data: Data, to url: URL, permissions: Int = 0o600,
+                             replace: Bool = true) throws {
         let directory = url.deletingLastPathComponent()
         let temporaryURL = directory.appendingPathComponent(
-            ".\(url.lastPathComponent).tmp.\(ProcessInfo.processInfo.processIdentifier)")
+            ".aq-\(UUID().uuidString)")
 
-        try? FileManager.default.removeItem(at: temporaryURL)
         guard FileManager.default.createFile(
             atPath: temporaryURL.path, contents: data,
             attributes: [.posixPermissions: permissions])
@@ -25,18 +25,26 @@ public enum AtomicFile {
             // never be reported after the destination has already changed.
             try FileManager.default.setAttributes(
                 [.posixPermissions: permissions], ofItemAtPath: temporaryURL.path)
-            if FileManager.default.fileExists(atPath: url.path) {
-                // replaceItemAt may preserve the destination's old permissions.
-                // Tighten them before replacement instead of changing them
-                // after the atomic commit.
-                try FileManager.default.setAttributes(
-                    [.posixPermissions: permissions], ofItemAtPath: url.path)
-                _ = try FileManager.default.replaceItemAt(url, withItemAt: temporaryURL)
-            } else {
-                try FileManager.default.moveItem(at: temporaryURL, to: url)
+            // RENAME_EXCL checks and publishes in one filesystem operation.
+            let published = replace
+                ? rename(temporaryURL.path, url.path)
+                : renamex_np(temporaryURL.path, url.path, UInt32(RENAME_EXCL))
+            if published != 0 {
+                // Some volumes lack exclusive rename. A hard link also
+                // publishes the complete file without replacing a winner.
+                if !replace && (errno == ENOTSUP || errno == EINVAL) {
+                    if link(temporaryURL.path, url.path) == 0 {
+                        try? FileManager.default.removeItem(at: temporaryURL)
+                        return
+                    }
+                }
+                let code = errno
+                if !replace && code == EEXIST { throw SessionError.outputExists(url.path) }
+                throw POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
             }
         } catch {
             try? FileManager.default.removeItem(at: temporaryURL)
+            if let error = error as? SessionError { throw error }
             throw SessionError.storeError("cannot commit '\(url.path)': \(error)")
         }
     }
@@ -174,11 +182,11 @@ public struct SessionStore: Sendable, Equatable {
     public func createSession(
         input: SessionInput, inputPath: String, outputPath: String
     ) throws -> SessionRecord {
-        guard !sessionExists(input.sessionID) else {
-            throw SessionError.sessionAlreadyExists(input.sessionID.uuidString)
-        }
+        try AtomicFile.ensureDirectory(root)
         let directory = sessionDirectory(input.sessionID)
-        try AtomicFile.ensureDirectory(directory)
+        let staging = root.appendingPathComponent(".creating-\(UUID().uuidString)", isDirectory: true)
+        try AtomicFile.ensureDirectory(staging)
+        defer { try? FileManager.default.removeItem(at: staging) }
 
         let now = Date().timeIntervalSince1970
         let record = SessionRecord(
@@ -186,10 +194,24 @@ public struct SessionStore: Sendable, Equatable {
             outputPath: outputPath, inputPath: inputPath,
             createdAtUnix: now, updatedAtUnix: now)
 
-        try AtomicFile.writeJSON(input, to: inputURL(input.sessionID))
-        try AtomicFile.writeJSON(record, to: recordURL(input.sessionID))
-        try AtomicFile.writeJSON(SessionDraft(sessionID: input.sessionID), to: draftURL(input.sessionID))
+        try AtomicFile.writeJSON(input, to: staging.appendingPathComponent("input.json"))
+        try AtomicFile.writeJSON(SessionDraft(sessionID: input.sessionID), to: staging.appendingPathComponent("draft.json"))
+        try AtomicFile.writeJSON(record, to: staging.appendingPathComponent("session.json"))
+        // A directory rename can replace an empty orphan from an older
+        // launcher, but never a nonempty directory (including a racing winner).
+        guard rename(staging.path, directory.path) == 0 else {
+            if errno == ENOTEMPTY || errno == EEXIST {
+                throw SessionError.sessionAlreadyExists(input.sessionID.uuidString)
+            }
+            throw SessionError.storeError("Cannot publish session (\(errno))")
+        }
         return record
+    }
+
+    private func checkIdentity(_ actual: UUID, _ version: Int, expected: UUID) throws {
+        guard actual == expected, version == exchangeSchemaVersion else {
+            throw SessionError.storeError("Mismatched session ID or unsupported schema")
+        }
     }
 
     public func loadRecord(_ id: UUID) throws -> SessionRecord {
@@ -198,7 +220,12 @@ public struct SessionStore: Sendable, Equatable {
             throw SessionError.sessionNotFound(id.uuidString)
         }
         do {
-            return try JSONDecoder().decode(SessionRecord.self, from: Data(contentsOf: url))
+            let record = try JSONDecoder().decode(SessionRecord.self, from: Data(contentsOf: url))
+            try checkIdentity(record.sessionID, record.schemaVersion, expected: id)
+            guard (record.state == .complete) == (record.resultStatus != nil) else {
+                throw SessionError.storeError("Inconsistent completion state")
+            }
+            return record
         } catch {
             throw SessionError.storeError("corrupt session state at '\(url.path)': \(error)")
         }
@@ -206,8 +233,10 @@ public struct SessionStore: Sendable, Equatable {
 
     public func loadInput(_ id: UUID) throws -> SessionInput {
         do {
-            return try JSONDecoder().decode(
-                SessionInput.self, from: Data(contentsOf: inputURL(id)))
+            let input = try JSONDecoder().decode(SessionInput.self, from: Data(contentsOf: inputURL(id)))
+            try checkIdentity(input.sessionID, input.schemaVersion, expected: id)
+            try validateSessionInput(input)
+            return input
         } catch {
             throw SessionError.storeError("corrupt input at '\(inputURL(id).path)': \(error)")
         }
@@ -219,7 +248,9 @@ public struct SessionStore: Sendable, Equatable {
             return SessionDraft(sessionID: id)
         }
         do {
-            return try JSONDecoder().decode(SessionDraft.self, from: Data(contentsOf: url))
+            let draft = try JSONDecoder().decode(SessionDraft.self, from: Data(contentsOf: url))
+            try checkIdentity(draft.sessionID, draft.schemaVersion, expected: id)
+            return draft
         } catch {
             throw SessionError.storeError("corrupt draft at '\(url.path)': \(error)")
         }
@@ -229,7 +260,9 @@ public struct SessionStore: Sendable, Equatable {
         let url = resultURL(id)
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         do {
-            return try JSONDecoder().decode(SessionResult.self, from: Data(contentsOf: url))
+            let result = try JSONDecoder().decode(SessionResult.self, from: Data(contentsOf: url))
+            try checkIdentity(result.sessionID, result.schemaVersion, expected: id)
+            return result
         } catch {
             throw SessionError.storeError("corrupt result at '\(url.path)': \(error)")
         }
@@ -239,8 +272,23 @@ public struct SessionStore: Sendable, Equatable {
     /// user content (no accepted answers, no draft). Used when the launcher
     /// fails to open the app so a retry does not hit a dead session id.
     public func removeWaitingSession(_ id: UUID) {
-        guard let record = try? loadRecord(id), record.state == .waiting else { return }
-        try? FileManager.default.removeItem(at: sessionDirectory(id))
+        let waiter = waitLock(id)
+        let app = appLock(id)
+        guard (try? waiter.acquire()) != nil else { return }
+        defer { waiter.releaseIfMine() }
+        guard (try? app.acquire()) != nil else { return }
+        defer { app.releaseIfMine() }
+        guard let record = try? loadRecord(id), record.state == .waiting,
+              let draft = try? loadDraft(id), draft.entries.isEmpty,
+              !FileManager.default.fileExists(atPath: resultURL(id).path),
+              !FileManager.default.fileExists(atPath: sessionDirectory(id).appendingPathComponent("audio").path)
+        else { return }
+        // Unpublish in one operation. A late attachment cannot observe a
+        // half-deleted draft or publish readiness during cleanup.
+        let retired = root.appendingPathComponent(".unused-\(UUID().uuidString)")
+        if rename(sessionDirectory(id).path, retired.path) == 0 {
+            try? FileManager.default.removeItem(at: retired)
+        }
     }
 
     public func updateRecord(_ record: SessionRecord) throws {
@@ -279,6 +327,18 @@ public struct SessionStore: Sendable, Equatable {
         return true
     }
 
+    /// An internal submission can outlive the waiter that delivers it.
+    public func outputReady(_ record: SessionRecord) -> Bool {
+        guard record.state == .complete, let result = try? loadResult(record.sessionID),
+              record.resultStatus == result.status,
+              let input = try? loadInput(record.sessionID),
+              (try? validateSessionResult(result, against: input, allowLegacySubmittedUnanswered: true)) != nil,
+              let bytes = try? Data(contentsOf: URL(fileURLWithPath: record.outputPath)),
+              let delivered = try? JSONDecoder().decode(SessionResult.self, from: bytes)
+        else { return false }
+        return delivered == result
+    }
+
     /// Copies the committed result to the destination the agent asked for,
     /// atomically, after verifying the binding to the session input.
     public func exportResult(of record: SessionRecord, to destination: URL) throws -> SessionResult {
@@ -286,7 +346,13 @@ public struct SessionStore: Sendable, Equatable {
         guard let result else {
             throw SessionError.storeError("session is marked complete but has no result file")
         }
-        let input = try loadInput(record.sessionID)
+        guard record.state == .complete, record.resultStatus == result.status,
+              try loadRecord(record.sessionID) == record else {
+            throw SessionError.resultShapeMismatch(detail: "Session state does not match the committed result")
+        }
+        let input: SessionInput
+        do { input = try loadInput(record.sessionID) }
+        catch { throw SessionError.resultShapeMismatch(detail: "Cannot bind the result to its original input") }
         // Older app builds emitted `submitted` for a batch that could still
         // contain unanswered items. Preserve export compatibility for those
         // already completed sessions; new commits remain strict.
@@ -299,7 +365,7 @@ public struct SessionStore: Sendable, Equatable {
         try AtomicFile.ensureDirectory(destination.deletingLastPathComponent())
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted]
-        try AtomicFile.write(try encoder.encode(result), to: destination)
+        try AtomicFile.write(try encoder.encode(result), to: destination, replace: false)
         return result
     }
 }
