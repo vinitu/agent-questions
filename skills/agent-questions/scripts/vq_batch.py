@@ -5,7 +5,7 @@
       Build the version-1 input file from a simple list of questions, in a new
       private directory, and print where everything is.
 
-  vq_batch.py summarize DIR
+  vq_batch.py summarize DIR --session-id UUID
       Check the result file of a finished interview against its input and print
       a compact summary of the answers.
 
@@ -28,6 +28,7 @@ MAX_QUESTIONS = 200
 MAX_CHOICES = 4
 MAX_LABEL_BYTES = 2_000
 MAX_INPUT_BYTES = 512_000
+MAX_RAW_BYTES = 4_096_000  # Allows whitespace and escaped Unicode in the source list.
 FIELD_BYTES = {"id": 2000, "title": 200, "prompt": 10000, "context": 10000, "source_ref": 2000}
 QUESTION_KEYS = {"id", "title", "prompt", "context", "choices", "source_ref", "yes", "no", "withdraw"}
 RESERVED_CHOICE_IDS = {"yes", "no"}
@@ -46,9 +47,11 @@ def text_field(raw, key, index, required=False):
         return None
     if not isinstance(value, str) or not value.strip():
         fail(f"question {index}: '{key}' must be a nonblank string")
-    if len(value.strip().encode("utf-8")) > FIELD_BYTES[key]:
+    if key not in ("id", "source_ref"):
+        value = value.strip()
+    if len(value.encode("utf-8")) > FIELD_BYTES[key]:
         fail(f"question {index}: '{key}' exceeds {FIELD_BYTES[key]} bytes")
-    return value.strip()
+    return value
 
 
 def build_choices(raw, index):
@@ -66,16 +69,16 @@ def build_choices(raw, index):
         elif isinstance(item, dict) and set(item) == {"id", "label"}:
             if not all(isinstance(item[k], str) for k in ("id", "label")):
                 fail(f"question {index}: choice id and label must be strings")
-            choice = {"id": item["id"].strip(), "label": item["label"].strip()}
+            choice = {"id": item["id"], "label": item["label"].strip()}
         else:
             fail(f"question {index}: a choice is a string or an object with id and label")
-        if not choice["id"] or not choice["label"]:
+        if not choice["id"].strip() or not choice["label"]:
             fail(f"question {index}: a choice has an empty id or label")
         if len(choice["id"].encode()) > 500 or len(choice["label"].encode()) > MAX_LABEL_BYTES:
             fail(f"question {index}: choice id or label too long")
         normalized = unicodedata.normalize("NFC", choice["id"])
         if normalized in seen:
-            fail(f"question {index}: choice id '{choice['id']}' appears twice")
+            fail(f"question {index}: choice id appears twice")
         if choice["id"] in RESERVED_CHOICE_IDS and raw.get(choice["id"]) is not None:
             fail(f"question {index}: the choice id '{choice['id']}' is taken by the {choice['id']} button")
         seen.add(normalized)
@@ -88,7 +91,7 @@ def build_question(index, raw):
         fail(f"question {index}: must be an object")
     unknown = sorted(set(raw) - QUESTION_KEYS)
     if unknown:
-        fail(f"question {index}: unknown fields {', '.join(unknown)}")
+        fail(f"question {index}: unknown fields")
     question = {"id": text_field(raw, "id", index) or f"q{index:02d}"}
     title = text_field(raw, "title", index)
     if title:
@@ -138,11 +141,28 @@ def write_private(path, content):
         handle.write(content)
 
 
+def unique_fields(pairs):
+    fields = {}
+    seen = set()
+    for key, value in pairs:
+        normalized = unicodedata.normalize("NFC", key)
+        if normalized in seen:
+            raise ValueError("duplicate key")
+        seen.add(normalized)
+        fields[key] = value
+    return fields
+
+
+def read_document(path, limit=None):
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1 if limit is not None else -1)
+    if limit is not None and len(data) > limit:
+        raise ValueError("size limit exceeded")
+    return json.loads(data.decode("utf-8"), object_pairs_hook=unique_fields)
+
+
 def prepare(args):
-    try:
-        raw = json.loads(Path(args.questions).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        fail(f"cannot read the questions file: {error}")
+    raw = read_document(Path(args.questions), MAX_RAW_BYTES)
     if isinstance(raw, dict) and isinstance(raw.get("questions"), list):
         raw = raw["questions"]
     if not isinstance(raw, list) or not raw:
@@ -176,8 +196,8 @@ def prepare(args):
 
 def summarize(args):
     directory = Path(args.dir)
-    source = json.loads((directory / "input.json").read_text(encoding="utf-8"))
-    result = json.loads((directory / "answers.json").read_text(encoding="utf-8"))
+    source = read_document(directory / "input.json", MAX_INPUT_BYTES)
+    result = read_document(directory / "answers.json")
     for data in (source, result):
         if (not isinstance(data, dict) or type(data.get("schema_version")) is not int
                 or data["schema_version"] != SCHEMA_VERSION):
@@ -185,11 +205,11 @@ def summarize(args):
     if (source.get("locale") != LOCALE or not isinstance(source.get("questions"), list)
             or not source["questions"] or not all(isinstance(q, dict) for q in source["questions"])):
         fail("invalid source questions", 3)
-    if not same_session(result.get("session_id"), source.get("session_id")):
+    if not all(same_session(doc.get("session_id"), args.session_id) for doc in (source, result)):
         fail("the result belongs to another session", 3)
     status = result.get("status")
     if status not in ("submitted", "partial"):
-        fail(f"unexpected result status {status!r}", 3)
+        fail("unexpected result status", 3)
     items = result.get("items")
     if not isinstance(items, list):
         fail("the result has no items", 3)
@@ -204,7 +224,7 @@ def summarize(args):
             fail("the result must preserve the original questions and order", 3)
         state = item.get("answer_state")
         if not isinstance(state, str) or state not in counts:
-            fail(f"unknown answer_state {state!r}", 3)
+            fail("unknown answer_state", 3)
         text = item.get("answer_text")
         if "answer_text" not in item or (text is not None) != (state == "answered"):
             fail("answer_text must be present exactly for answered items", 3)
@@ -220,7 +240,7 @@ def summarize(args):
                     or buttons.get(choice) != text):
                 fail("choice_id does not match the original button and answer", 3)
         if state == "withdrawn" and question.get("withdraw") is not True:
-            fail(f"question {question.get('id')!r} was withdrawn but does not allow it", 3)
+            fail("withdrawal is not allowed for this question", 3)
         counts[state] += 1
         entry = {"id": question["id"], "title": question.get("title") or question["prompt"],
                  "state": state, "answer": text}
@@ -234,7 +254,8 @@ def summarize(args):
         status = "partial"
     if status == "partial" and not counts["unanswered"]:
         fail("the result status does not match the unanswered questions", 3)
-    print(json.dumps({"status": status, "counts": counts, "items": summary},
+    print(json.dumps({"session_id": str(uuid.UUID(args.session_id)), "status": status,
+                      "counts": counts, "items": summary},
                      ensure_ascii=False, indent=2))
 
 
@@ -247,6 +268,7 @@ def main():
     prepare_parser.set_defaults(run=prepare)
     summarize_parser = sub.add_parser("summarize")
     summarize_parser.add_argument("dir")
+    summarize_parser.add_argument("--session-id", required=True)
     summarize_parser.set_defaults(run=summarize)
     args = parser.parse_args()
     try:

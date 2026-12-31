@@ -54,6 +54,7 @@ public typealias CommittedStatus = ResultStatus
 public struct SessionRecord: Codable, Equatable, Sendable {
     public var schemaVersion: Int
     public var sessionID: UUID
+    public var inputDigest: String?
     public var state: SessionState
     /// The committed result status when `state == .complete`.
     public var resultStatus: CommittedStatus?
@@ -79,6 +80,7 @@ public struct SessionRecord: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case schemaVersion = "schema_version"
         case sessionID = "session_id"
+        case inputDigest = "input_digest"
         case state
         case resultStatus = "result_status"
         case outputPath = "output_path"
@@ -109,6 +111,9 @@ public struct DraftEntry: Codable, Equatable, Sendable {
     public var choiceID: String?
     /// A failed take must be reviewed even after closing and reopening.
     public var needsReview: Bool?
+    /// A replacement is provisional until the final transcript arrives.
+    public var takeInProgress: Bool?
+    public var pendingText: String?
 
     public init(state: DraftEntryState, text: String?, updatedAtUnix: Double,
                 audioFile: String? = nil, choiceID: String? = nil) {
@@ -126,6 +131,8 @@ public struct DraftEntry: Codable, Equatable, Sendable {
         case audioFile = "audio_file"
         case choiceID = "choice_id"
         case needsReview = "needs_review"
+        case takeInProgress = "take_in_progress"
+        case pendingText = "pending_text"
     }
 }
 

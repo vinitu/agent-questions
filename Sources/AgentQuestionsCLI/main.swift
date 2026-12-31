@@ -76,38 +76,22 @@ func parseTimeout(_ raw: String?) -> Double {
     return seconds
 }
 
-func flagValue(_ name: String, in arguments: [String]) -> String? {
-    guard let index = arguments.firstIndex(of: name), index + 1 < arguments.count else {
-        return nil
-    }
-    return arguments[index + 1]
-}
-
 func parseRunArguments(_ arguments: [String]) -> (input: String, output: String, timeout: Double) {
-    var input: String?
-    var output: String?
-    var index = 0
-    while index < arguments.count {
-        let argument = arguments[index]
-        if argument == "--input" {
-            guard index + 1 < arguments.count else { exitWithUsage("--input needs a path argument.") }
-            input = arguments[index + 1]
-            index += 2
-        } else if argument == "--output" {
-            guard index + 1 < arguments.count else { exitWithUsage("--output needs a path argument.") }
-            output = arguments[index + 1]
-            index += 2
-        } else if argument == "--timeout" {
-            guard index + 1 < arguments.count else { exitWithUsage("--timeout needs a seconds argument.") }
-            _ = parseTimeout(arguments[index + 1])
-            index += 2
-        } else {
-            exitWithUsage("Unknown argument '\(argument)' for run.")
+    let flags: Set<String> = ["--input", "--output", "--timeout"]
+    var values: [String: String] = [:]
+    var args = arguments.makeIterator()
+    while let name = args.next() {
+        guard flags.contains(name) else { exitWithUsage("Unknown argument for run.") }
+        guard values[name] == nil else { exitWithUsage("\(name) may be given once.") }
+        guard let value = args.next(), !value.isEmpty, !flags.contains(value) else {
+            exitWithUsage("\(name) needs an argument.")
         }
+        values[name] = value
     }
-    guard let resolvedInput = input else { exitWithUsage("run needs --input <questions.json>.") }
-    guard let resolvedOutput = output else { exitWithUsage("run needs --output <answers.json>.") }
-    return (resolvedInput, resolvedOutput, parseTimeout(flagValue("--timeout", in: arguments)))
+    guard let input = values["--input"], let output = values["--output"] else {
+        exitWithUsage("run requires --input and --output.")
+    }
+    return (input, output, parseTimeout(values["--timeout"]))
 }
 
 // MARK: - cancellation
@@ -180,7 +164,7 @@ enum WaitResult {
 // MARK: - failures
 
 enum Failure {
-    case invalidInput(ValidationError)
+    case invalidInput(ValidationError, question: Int? = nil)
     case missingInput(String)
     case unknownSession(String)
     case sessionExists(String)
@@ -193,13 +177,32 @@ enum Failure {
     case internalError(Error)
 }
 
+// stderr may be redirected into an agent log. Never include a coding path,
+// a question identifier or a value supplied by the batch in diagnostics.
+func diagnostic(_ error: ValidationError) -> String {
+    switch error {
+    case .duplicateQuestionID: return "Duplicate question id."
+    case .duplicateChoiceID: return "Duplicate choice id."
+    case .invalidChoice: return "Invalid choice."
+    case .invalidButton: return "Invalid button."
+    case .tooManyChoices: return "Too many choices."
+    case .emptyTitle: return "Empty question title."
+    case .unsupportedLocale: return "Unsupported locale."
+    case .malformedJSON: return "Invalid JSON or unreadable input."
+    case .tooLarge: return "Input exceeds the size limit."
+    case .limitExceeded(let field, _, _): return "Field \(field) exceeds the size limit."
+    default: return error.description
+    }
+}
+
 func exitWithFailure(_ failure: Failure) -> Never {
     let code: Int32
     let message: String
+    var conflict: [String: String] = [:]
     switch failure {
-    case .invalidInput(let error):
+    case .invalidInput(let error, let question):
         code = EX_DATAERR
-        message = String(describing: error)
+        message = (question.map { "Question \($0). " } ?? "") + diagnostic(error)
     case .missingInput(let path):
         code = EX_NOINPUT
         message = "Input file not found: \(path)"
@@ -207,15 +210,19 @@ func exitWithFailure(_ failure: Failure) -> Never {
         code = EX_NOINPUT
         message = "No session with id '\(id)'. Use agent-questions run to create one."
     case .sessionExists(let id):
+        conflict = ["error": "session_exists", "session_id": id]
         code = EX_CANTCREAT
         message = "Session '\(id)' already exists. Use resume or status instead of run."
     case .outputExists(let path):
+        conflict = ["error": "output_exists"]
         code = EX_CANTCREAT
         message = "Output '\(path)' already exists; a result is only written once. "
             + "Pick a different --output or delete the file deliberately."
     case .busy(let id, let pid):
+        conflict = ["error": "busy", "session_id": id]
         code = EX_CANTCREAT
-        message = "Session '\(id)' is already held by the process \(pid)."
+        message = "Interview busy (process \(pid)). Check status for requested session \(id). "
+            + "If status returns 66 after a busy run, retry run with the same input and output once free."
     case .writeFailure:
         code = EX_IOERR
         message = "Session or output I/O failed. Check the destination and free space, then resume the saved session if present."
@@ -231,9 +238,16 @@ func exitWithFailure(_ failure: Failure) -> Never {
     case .internalMessage(let detail):
         code = EX_SOFTWARE
         message = detail
-    case .internalError(let error):
+    case .internalError:
         code = EX_SOFTWARE
-        message = "Unexpected error: \(error)"
+        message = "Invalid session state or result. Check the original session before retrying."
+    }
+    if !conflict.isEmpty {
+        conflict["message"] = message
+        if let json = try? JSONEncoder().encode(conflict) {
+            FileHandle.standardError.write(json + Data([10]))
+            exit(code)
+        }
     }
     FileHandle.standardError.write(Data("\(message)\n".utf8))
     exit(code)
@@ -423,6 +437,18 @@ func finishWaiting(_ waitResult: WaitResult, record: SessionRecord,
     }
 }
 
+func checkDestination(_ outputURL: URL) {
+    var info = stat()
+    if lstat(outputURL.path, &info) == 0 { exitWithFailure(.outputExists(outputURL.path)) }
+    guard errno == ENOENT else { exitWithFailure(.writeFailure) }
+    do {
+        try AtomicFile.ensureDirectory(outputURL.deletingLastPathComponent())
+        guard FileManager.default.isWritableFile(atPath: outputURL.deletingLastPathComponent().path) else {
+            exitWithFailure(.writeFailure)
+        }
+    } catch { exitWithFailure(.writeFailure) }
+}
+
 func runCommand(_ arguments: [String]) async -> Never {
     let (inputArgument, outputArgument, timeout) = parseRunArguments(arguments)
     let inputURL = URL(fileURLWithPath: expandPath(inputArgument))
@@ -432,25 +458,18 @@ func runCommand(_ arguments: [String]) async -> Never {
     guard FileManager.default.fileExists(atPath: inputURL.path) else {
         exitWithFailure(.missingInput(inputURL.path))
     }
-    if FileManager.default.fileExists(atPath: outputURL.path) {
-        exitWithFailure(.outputExists(outputURL.path))
-    }
 
     let input: SessionInput
+    var question: Int?
     do {
-        input = try loadSessionInput(from: inputURL)
+        input = try loadSessionInput(from: inputURL) { question = $0 }
     } catch let error as ValidationError {
-        exitWithFailure(.invalidInput(error))
+        exitWithFailure(.invalidInput(error, question: question))
     } catch {
         exitWithFailure(.invalidInput(.malformedJSON(String(describing: error))))
     }
 
-    do {
-        try AtomicFile.ensureDirectory(outputURL.deletingLastPathComponent())
-        guard FileManager.default.isWritableFile(atPath: outputURL.deletingLastPathComponent().path) else {
-            exitWithFailure(.writeFailure)
-        }
-    } catch { exitWithFailure(.writeFailure) }
+    checkDestination(outputURL)
 
     let record: SessionRecord
     do {
@@ -476,9 +495,9 @@ func runCommand(_ arguments: [String]) async -> Never {
         if case .sessionBusy(_, let pid) = error {
             exitWithFailure(.busy(input.sessionID.uuidString, pid: pid))
         }
-        exitWithFailure(.internalError(error))
+        exitWithFailure(.writeFailure)
     } catch {
-        exitWithFailure(.internalError(error))
+        exitWithFailure(.writeFailure)
     }
 
     installSignalHandlers()
@@ -490,7 +509,8 @@ func runCommand(_ arguments: [String]) async -> Never {
         }
         waitLock.releaseIfMine()
         store.removeWaitingSession(input.sessionID)
-        if case .sessionBusy(let name, let pid) = error { exitWithFailure(.busy(name, pid: pid)) }
+        if case .storeError = error { exitWithFailure(.writeFailure) }
+        if case .sessionBusy(_, let pid) = error { exitWithFailure(.busy(input.sessionID.uuidString, pid: pid)) }
         exitWithFailure(.appUnavailable(String(describing: error)))
     } catch {
         if cancelRequested != 0 {
@@ -550,6 +570,7 @@ func resumeCommand(_ arguments: [String]) async -> Never {
         exitWithFailure(.internalError(error))
     }
 
+    checkDestination(URL(fileURLWithPath: record.outputPath))
     let waitLock = store.waitLock(id)
     do {
         try waitLock.acquire()
@@ -557,9 +578,9 @@ func resumeCommand(_ arguments: [String]) async -> Never {
         if case .sessionBusy(_, let pid) = error {
             exitWithFailure(.busy(id.uuidString, pid: pid))
         }
-        exitWithFailure(.internalError(error))
+        exitWithFailure(.writeFailure)
     } catch {
-        exitWithFailure(.internalError(error))
+        exitWithFailure(.writeFailure)
     }
 
     installSignalHandlers()
@@ -571,7 +592,8 @@ func resumeCommand(_ arguments: [String]) async -> Never {
                 finishWaiting(.cancelled, record: record, store: store, waitLock: waitLock)
             }
             waitLock.releaseIfMine()
-            if case .sessionBusy(let name, let pid) = error { exitWithFailure(.busy(name, pid: pid)) }
+            if case .storeError = error { exitWithFailure(.writeFailure) }
+            if case .sessionBusy(_, let pid) = error { exitWithFailure(.busy(id.uuidString, pid: pid)) }
             exitWithFailure(.appUnavailable(String(describing: error)))
         } catch {
             if cancelRequested != 0 {

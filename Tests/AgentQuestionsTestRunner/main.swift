@@ -278,6 +278,26 @@ func testLoadFromDisk() throws {
     do { _ = try loadSessionInput(from: url, limits: limits); Harness.check(true, "") }
     catch { Harness.check(false, "valid file rejected: \(error)") }
 
+    let encoded = try JSONEncoder().encode(makeInput([makeQuestion()]))
+    let valid = String(decoding: encoded, as: UTF8.self)
+    for duplicate in [#""prompt":"extra","prompt":"#, #""pr\u006fmpt":"extra","prompt":"#] {
+        let ambiguous = valid.replacingOccurrences(of: #""prompt":"#, with: duplicate)
+        try Data(ambiguous.utf8).write(to: url)
+        do {
+            _ = try loadSessionInput(from: url)
+            Harness.check(false, "duplicate JSON field accepted")
+        } catch ValidationError.malformedJSON { Harness.check(true, "duplicate rejected") }
+    }
+    try encoded.write(to: url)
+    let exact = try loadSessionInput(from: url, limits: InputLimits(maxInputBytes: encoded.count))
+    Harness.check(exact.questions.count == 1, "inclusive byte limit")
+    do {
+        _ = try loadSessionInput(from: url, limits: InputLimits(maxInputBytes: 8))
+        Harness.check(false, "small limit ignored")
+    } catch let error as ValidationError {
+        Harness.check(error == .tooLarge(actualBytes: 9, limitBytes: 8), "bounded read stops after one extra byte")
+    }
+
     try Data("{}".utf8).write(to: url)
     do {
         _ = try loadSessionInput(from: url, limits: limits)

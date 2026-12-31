@@ -108,6 +108,21 @@ final class PCMFormatError: Error, CustomStringConvertible {
 final class CaptureHealth: @unchecked Sendable {
     private let lock = NSLock()
     private var lastBuffer: TimeInterval?
+    private var invalidFormat = false
+
+    func rejectFormat() { lock.withLock { invalidFormat = true } }
+
+    func failure(stopping: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> SpeechFailure? {
+        if lock.withLock({ invalidFormat }) { return .unsupportedFormat }
+        if stalled(now: now) { return .deviceUnavailable }
+        // An immediate Enter can beat the first buffer. Beyond that short
+        // grace period a zero-buffer take is a device failure, not silence.
+        if stopping && !hasSamples {
+            return lock.withLock { now - start < 0.5 ? .silent : .deviceUnavailable }
+        }
+        return nil
+    }
+
     private var start: TimeInterval
 
     init(now: TimeInterval = ProcessInfo.processInfo.systemUptime) { start = now }
@@ -214,7 +229,10 @@ final class MicCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
             let attached = delegateQueue.sync {
                 guard activeID == id else { return false }
                 onBuffer = { buffer, format in run.handle(buffer: buffer, format: format) }
-                self.onError = onError
+                self.onError = { error in
+                    if error is PCMFormatError { run.health.rejectFormat() }
+                    onError(error)
+                }
                 return true
             }
             guard attached else { return }
@@ -259,7 +277,10 @@ final class MicCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
             onError?(PCMFormatError(formatID: asbd.pointee.mFormatID))
             return
         }
-        guard let format = AVAudioFormat(streamDescription: asbd) else { return }
+        guard let format = AVAudioFormat(streamDescription: asbd) else {
+            onError?(PCMFormatError(formatID: asbd.pointee.mFormatID))
+            return
+        }
         let frameCount = AVAudioFrameCount(CMSampleBufferGetNumSamples(sampleBuffer))
         guard frameCount > 0,
               let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount)
@@ -268,7 +289,10 @@ final class MicCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
         guard CMSampleBufferCopyPCMDataIntoAudioBufferList(
             sampleBuffer, at: 0, frameCount: Int32(frameCount),
             into: buffer.mutableAudioBufferList) == noErr
-        else { return }
+        else {
+            onError?(PCMFormatError(formatID: asbd.pointee.mFormatID))
+            return
+        }
         onBuffer?(buffer, format)
     }
 }
@@ -487,10 +511,15 @@ final class RecordingRun: @unchecked Sendable {
     private var converter: AVAudioConverter?
     private var audioFile: AVAudioFile?
     private(set) var audioURL: URL
-    private var fileOpened = false
+    private var sourceFormat: AVAudioFormat?
+    private(set) var fileFailed = false
+    private var wroteAudio = false
+    private let writeBuffer: (AVAudioFile, AVAudioPCMBuffer) throws -> Void
     var onLevel: (@Sendable (Double) -> Void)?
 
-    init(token: CaptureToken, audioURL: URL) {
+    init(token: CaptureToken, audioURL: URL,
+         writeBuffer: @escaping (AVAudioFile, AVAudioPCMBuffer) throws -> Void = { try $0.write(from: $1) }) {
+        self.writeBuffer = writeBuffer
         self.token = token
         self.audioURL = audioURL
     }
@@ -510,6 +539,18 @@ final class RecordingRun: @unchecked Sendable {
         audioFile = nil
     }
 
+    /// Only call after detaching the capture delegate. Even an incomplete
+    /// take may contain useful audio, but it cannot be a final transcript.
+    func preserveForReview() -> String? {
+        stop()
+        pipeline?.cancel()
+        guard wroteAudio else {
+            try? FileManager.default.removeItem(at: audioURL)
+            return nil
+        }
+        return audioURL.lastPathComponent
+    }
+
     func discard() {
         stop()
         pipeline?.cancel()
@@ -521,59 +562,76 @@ final class RecordingRun: @unchecked Sendable {
         pipeline?.currentVolatile() ?? ""
     }
 
-    /// Returns the recognized text through the dictation pipeline, or through
-    /// the file fallback, or an empty string when nothing was recognized.
-    func finish() async -> (text: String, engine: String, failed: Bool) {
+    typealias Recognition = (text: String, engine: String, failed: Bool)
+
+    static func resolve(primary: DictationPipeline.ResultSummary?, fallback: String?,
+                        heardSpeech: Bool, fileFailed: Bool) -> Recognition {
+        if let primary, !primary.failed, !TranscriptCleaner.clean(primary.text).isEmpty {
+            return (primary.text, "DictationTranscriber", false)
+        }
+        let lostSpeech = heardSpeech || (primary?.volatileCount ?? 0) > 0
+        if !fileFailed, let fallback {
+            let empty = TranscriptCleaner.clean(fallback).isEmpty
+            return (fallback, "SFSpeechRecognizer", empty && lostSpeech)
+        }
+        return ("", "DictationTranscriber", primary?.failed != false || lostSpeech || fileFailed)
+    }
+
+    static func shouldRetry(_ primary: DictationPipeline.ResultSummary?, completeFile: Bool) -> Bool {
+        completeFile && (primary?.failed != false || TranscriptCleaner.clean(primary?.text ?? "").isEmpty)
+    }
+
+    func finish() async -> Recognition {
         precondition(!active)
-        var failed = pipeline == nil
-        var text = ""
-        var engine = "DictationTranscriber"
-        if let pipeline {
-            let summary = await pipeline.finish(timeoutSeconds: 15)
-            text = summary.text
-            failed = summary.failed
+        let primary = await pipeline?.finish(timeoutSeconds: 15)
+        let heard = !currentVolatile().isEmpty
+        var fallback: String?
+        if Self.shouldRetry(primary, completeFile: wroteAudio && !fileFailed) {
+            fallback = await FileFallback.transcribe(fileURL: audioURL)
         }
-        if TranscriptCleaner.clean(text).isEmpty, FileManager.default.fileExists(atPath: audioURL.path) {
-            if let fallback = await FileFallback.transcribe(fileURL: audioURL) {
-                text = fallback
-                failed = false
-                engine = "SFSpeechRecognizer"
-            } else {
-                failed = true
-            }
-        }
-        if TranscriptCleaner.clean(text).isEmpty && !currentVolatile().isEmpty {
-            failed = true
-        }
-        return (text, engine, failed)
+        return Self.resolve(primary: primary, fallback: fallback, heardSpeech: heard, fileFailed: fileFailed)
     }
 
     func handle(buffer: AVAudioPCMBuffer, format: AVAudioFormat) {
         guard active else { return }
+        guard buffer.format == format, sourceFormat == nil || sourceFormat == format else {
+            health.rejectFormat()
+            return
+        }
+        sourceFormat = format
         health.received()
         let level = SpeechMeter.rms(of: buffer)
         let clamped = min(max(level * 4, 0), 1)
         onLevel?(clamped)
 
-        if !fileOpened {
-            fileOpened = true
-            audioFile = try? AVAudioFile(
-                forWriting: audioURL, settings: format.settings,
-                commonFormat: format.commonFormat, interleaved: format.isInterleaved)
+        if !fileFailed {
+            do {
+                if audioFile == nil {
+                    audioFile = try AVAudioFile(
+                        forWriting: audioURL, settings: format.settings,
+                        commonFormat: format.commonFormat, interleaved: format.isInterleaved)
+                }
+                if let audioFile {
+                    try writeBuffer(audioFile, buffer)
+                    wroteAudio = true
+                }
+            } catch {
+                fileFailed = true
+                audioFile = nil
+            }
         }
-        try? audioFile?.write(from: buffer)
 
         guard let pipeline, let analyzerFormat else { return }
         if converter == nil, format != analyzerFormat {
             converter = AVAudioConverter(from: format, to: analyzerFormat)
         }
-        if let converter {
-            for piece in AudioConverters.convert(
-                buffer: buffer, format: format, to: analyzerFormat, using: converter) {
-                pipeline.feed(piece)
-            }
-        } else if format == analyzerFormat {
+        if format == analyzerFormat {
             pipeline.feed(buffer)
+        } else if let converter, let pieces = AudioConverters.convert(
+            buffer: buffer, format: format, to: analyzerFormat, using: converter) {
+            for piece in pieces { pipeline.feed(piece) }
+        } else {
+            health.rejectFormat()
         }
     }
 }
@@ -583,6 +641,7 @@ final class RecordingRun: @unchecked Sendable {
 @MainActor
 package protocol SpeechCapturing: AnyObject {
     var phase: SpeechPhase { get }
+    var recoveryAudioFile: String? { get }
     var persistedDeviceUID: String? { get set }
     var recordingQuestionID: String? { get }
     var onTranscript: ((_ questionID: String, _ rawText: String, _ engine: String) -> Void)? { get set }
@@ -615,6 +674,7 @@ final class SpeechCaptureController: ObservableObject, SpeechCapturing {
     package var onStateChange: ((_ phase: SpeechPhase) -> Void)?
     package var onLiveText: ((_ questionID: String, _ text: String) -> Void)?
 
+    private(set) var recoveryAudioFile: String?
     private var run: RecordingRun?
     private var transcription: Task<Void, Never>?
     /// One shared capture for the whole interview: a fresh AVCaptureSession
@@ -695,6 +755,7 @@ final class SpeechCaptureController: ObservableObject, SpeechCapturing {
 
     package func startRecording(questionID: String) {
         guard canRecord else { return }
+        recoveryAudioFile = nil
         launchingRecording = true
         let attemptID = UUID()
         launchAttemptID = attemptID
@@ -814,8 +875,8 @@ final class SpeechCaptureController: ObservableObject, SpeechCapturing {
     package func stopRecording() {
         guard case .recording = phase, let current = run else { return }
         stopInput()
-        guard current.health.hasSamples, !current.health.stalled() else {
-            finishFailedRun(current, reason: SpeechFailure.deviceUnavailable.message)
+        if let failure = current.health.failure(stopping: true) {
+            finishFailedRun(current, reason: failure.message)
             return
         }
         phase = .transcribing
@@ -830,6 +891,7 @@ final class SpeechCaptureController: ObservableObject, SpeechCapturing {
                 self.onTranscript?(current.token.questionID, outcome.text, outcome.engine)
             }
             if outcome.failed {
+                self.recoveryAudioFile = current.preserveForReview()
                 self.phase = .failed(reason: SpeechFailure.engineError("audio could not be transcribed").message)
             } else if TranscriptCleaner.clean(outcome.text).isEmpty {
                 self.phase = .failed(reason: SpeechFailure.silent.message)
@@ -862,7 +924,7 @@ final class SpeechCaptureController: ObservableObject, SpeechCapturing {
     private func finishFailedRun(_ current: RecordingRun, reason: String) {
         stopInput()
         run = nil
-        current.discard()
+        recoveryAudioFile = current.preserveForReview()
         recordingQuestionID = nil
         liveVolatile = ""
         phase = .failed(reason: reason)
@@ -918,8 +980,8 @@ final class SpeechCaptureController: ObservableObject, SpeechCapturing {
                 let seconds = Int(Date().timeIntervalSince(startedAt))
                 self.lastElapsed = seconds
                 if case .recording = self.phase {
-                    if self.run?.health.stalled() == true {
-                        self.failCurrentRun(reason: SpeechFailure.deviceUnavailable.message)
+                    if let failure = self.run?.health.failure(stopping: false) {
+                        self.failCurrentRun(reason: failure.message)
                         return
                     }
                     self.phase = .recording(elapsed: seconds)
@@ -990,15 +1052,18 @@ enum AudioConverters {
     static func convert(
         buffer: AVAudioPCMBuffer, format source: AVAudioFormat,
         to target: AVAudioFormat, using converter: AVAudioConverter
-    ) -> [AVAudioPCMBuffer] {
+    ) -> [AVAudioPCMBuffer]? {
+        guard buffer.format == source, converter.inputFormat == source,
+              converter.outputFormat == target else { return nil }
         if source == target { return [buffer] }
         let ratio = Double(target.sampleRate) / Double(source.sampleRate)
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 2048
         guard let output = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else {
-            return []
+            return nil
         }
         let box = OnceBox(buffer: buffer)
-        _ = converter.convert(to: output, error: nil) { _, status in
+        var error: NSError?
+        let status = converter.convert(to: output, error: &error) { _, status in
             if box.done {
                 status.pointee = .noDataNow
                 return nil
@@ -1007,6 +1072,7 @@ enum AudioConverters {
             status.pointee = .haveData
             return box.buffer
         }
+        guard status != .error, error == nil else { return nil }
         return output.frameLength > 0 ? [output] : []
     }
 }

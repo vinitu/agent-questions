@@ -148,10 +148,26 @@ if helper.is_file():
                       "status": "partial", "items": items}
             answers = scratch / "batch/answers.json"
             answers.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-            summary = run_helper("summarize", str(scratch / "batch"))
+            def summarize():
+                return run_helper("summarize", str(scratch / "batch"), "--session-id", info["session_id"])
+
+            require(run_helper("summarize", str(scratch / "batch")).returncode == 2,
+                    "summarize requires the original session id")
+            different = str(uuid.uuid4())
+            source = scratch / "batch/input.json"
+            source.write_text(json.dumps(dict(made, session_id=different)))
+            answers.write_text(json.dumps(dict(result, session_id=different)))
+            require(summarize().returncode == 3, "reject a matching pair from another interview")
+            source.write_text(json.dumps(made))
+            answers.write_text(json.dumps(result).replace('"answer_text": "Renew"',
+                r'"answer_text": "Renew", "answer_\u0074ext": "Changed"'))
+            require(summarize().returncode == 3, "reject duplicate escaped keys in nested answers")
+            answers.write_text(json.dumps(result))
+            summary = summarize()
             require(summary.returncode == 0, f"summarize failed: {summary.stderr}")
             if summary.returncode == 0:
                 report = json.loads(summary.stdout)
+                require(report["session_id"] == info["session_id"], "summary reports verified session")
                 require(report["status"] == "partial"
                         and report["counts"] == {"answered": 2, "withdrawn": 1, "skipped": 0, "unanswered": 1},
                         "summarize counts")
@@ -162,7 +178,7 @@ if helper.is_file():
 
             legacy = dict(result, status="submitted")
             answers.write_text(json.dumps(legacy), encoding="utf-8")
-            legacy_summary = run_helper("summarize", str(scratch / "batch"))
+            legacy_summary = summarize()
             require(legacy_summary.returncode == 0 and json.loads(legacy_summary.stdout)["status"] == "partial",
                     "legacy submitted batches with unanswered questions are reported as partial")
 
@@ -175,37 +191,37 @@ if helper.is_file():
             ):
                 damaged = dict(result, items=[dict(items[0], **change), *items[1:]])
                 answers.write_text(json.dumps(damaged), encoding="utf-8")
-                require(run_helper("summarize", str(scratch / "batch")).returncode == 3,
+                require(summarize().returncode == 3,
                         "summarize must reject mismatched source fields, buttons and answers")
 
             # the app writes the session id in capitals; it is the same session
             result["session_id"] = made["session_id"].upper()
             answers.write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-            require(run_helper("summarize", str(scratch / "batch")).returncode == 0,
+            require(summarize().returncode == 0,
                     "summarize must accept the session id in capitals")
             result["session_id"] = str(uuid.uuid4())
             answers.write_text(json.dumps(result), encoding="utf-8")
-            require(run_helper("summarize", str(scratch / "batch")).returncode == 3,
+            require(summarize().returncode == 3,
                     "summarize must reject a result of another session")
             result["session_id"] = made["session_id"]
             result["items"] = [items[1], items[0], items[2], items[3]]
             answers.write_text(json.dumps(result), encoding="utf-8")
-            require(run_helper("summarize", str(scratch / "batch")).returncode == 3,
+            require(summarize().returncode == 3,
                     "summarize must reject changed question order")
             result["items"] = [items[0], items[1],
                                {"question": made["questions"][2], "answer_state": "withdrawn",
                                 "answer_text": None}, items[3]]
             answers.write_text(json.dumps(result), encoding="utf-8")
-            require(run_helper("summarize", str(scratch / "batch")).returncode == 3,
+            require(summarize().returncode == 3,
                     "summarize must reject a withdrawal the question does not allow")
 
             for malformed in ("[]", "null", "{", '{"schema_version":true}', '{"items":{}}'):
                 answers.write_text(malformed, encoding="utf-8")
-                rejected = run_helper("summarize", str(scratch / "batch"))
+                rejected = summarize()
                 require(rejected.returncode == 3 and "error" in json.loads(rejected.stderr),
                         "malformed output must give JSON and exit 3")
             answers.unlink()
-            absent = run_helper("summarize", str(scratch / "batch"))
+            absent = summarize()
             require(absent.returncode == 3 and "error" in json.loads(absent.stderr), "missing answers give 3")
             (scratch / "batch").chmod(0o755)
             existing = run_helper("prepare", str(scratch / "questions.json"), "--dir", str(scratch / "batch"))
@@ -215,7 +231,31 @@ if helper.is_file():
             require(run_helper("prepare", str(scratch / "boundary.json"), "--dir", str(scratch / "edge")).returncode == 0,
                     "exact byte limits are inclusive")
 
+        exact = [{"prompt": "Synthetic", "id": " item ", "source_ref": " ref ",
+                  "choices": [{"id": " opt ", "label": "Option"}]}]
+        raw_path = scratch / "opaque.json"
+        raw_path.write_text(json.dumps(exact))
+        kept = run_helper("prepare", str(raw_path), "--dir", str(scratch / "exact"))
+        require(kept.returncode == 0 and json.loads((scratch / "exact/input.json").read_text())["questions"] == exact,
+                "preserve opaque ids and source references verbatim")
+        exact_info = json.loads(kept.stdout)
+        exact_item = {"question": exact[0], "answer_state": "answered", "answer_text": "Option", "choice_id": " opt "}
+        (scratch / "exact/answers.json").write_text(json.dumps({
+            "schema_version": 1, "session_id": exact_info["session_id"], "items": [exact_item], "status": "submitted"}))
+        verified = run_helper("summarize", str(scratch / "exact"), "--session-id", exact_info["session_id"])
+        row = json.loads(verified.stdout)["items"][0]
+        require((row["id"], row["source_ref"], row["choice_id"]) == (" item ", " ref ", " opt "),
+                "opaque references survive the complete handoff")
+        for raw in (' ' * 4_096_001 + json.dumps(exact), r'[{"prompt":"a","pr\u006fmpt":"b"}]',
+                    '[{"prompt":"x","choices":[{"id":"PRIVATE_MARK","label":"A"},{"id":"PRIVATE_MARK","label":"B"}]}]'):
+            raw_path.write_text(raw)
+            rejected = run_helper("prepare", str(raw_path), "--dir", str(scratch / "invalid"))
+            require(rejected.returncode == 2 and "PRIVATE_MARK" not in rejected.stderr + rejected.stdout,
+                    "reject oversized or ambiguous input without printing ids")
+
         for bad, why in (
+            ([{"prompt": "x", "id": " " + "x"*2000}], "count leading bytes of ids"),
+            ([{"prompt": "x", "choices": [{"id": " ", "label": "X"}]}], "blank choice id"),
             ([{"prompt": "  "}], "blank prompt"),
             ([{"prompt": "x"*10001}], "long prompt"),
             ([{"prompt": "x", "context": "я"*5001}], "long context"),

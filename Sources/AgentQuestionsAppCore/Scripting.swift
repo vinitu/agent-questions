@@ -144,7 +144,8 @@ final class NextQuestionScriptCommand: NSScriptCommand {
             let index = model.activeIndex
             let selected = model.isSubmissionSelected
             model.handleEnter()
-            return model.activeIndex != index || model.isSubmissionSelected != selected || model.stage == .sending || model.phase != .interviewing
+            if selected { return model.stage == .sending || model.phase != .interviewing }
+            return model.activeIndex != index || model.isSubmissionSelected
         }, command: self)
         return nil
     }

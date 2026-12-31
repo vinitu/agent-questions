@@ -172,6 +172,9 @@ private struct InterviewContentView: View {
     }
 
     private func preview(for question: Question) -> String {
+        if model.stage == .starting, model.currentQuestion?.id == question.id {
+            return InterviewText.startingStatus
+        }
         if model.isListening(on: question) {
             let live = model.liveText(for: question)
             return live.isEmpty ? InterviewText.listeningLabel : live
@@ -270,7 +273,7 @@ private struct InterviewContentView: View {
                 }
                 Spacer(minLength: 0)
                 if !withdrawn && !model.isEditing {
-                    MicButton(isListening: model.isListeningOnCurrent) { model.handleSpace() }
+                    MicButton(isListening: model.isListeningOnCurrent, isStarting: model.stage == .starting) { model.handleSpace() }
                 }
             }
         }
@@ -547,13 +550,14 @@ private struct AnswerButtonView: View {
 
 private struct MicButton: View {
     let isListening: Bool
+    let isStarting: Bool
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 8) {
                 LevelBars(active: isListening)
-                Text(isListening ? InterviewText.micOnLabel : InterviewText.micOffLabel)
+                Text(isStarting ? InterviewText.startingStatus : (isListening ? InterviewText.micOnLabel : InterviewText.micOffLabel))
             }
             .font(.callout)
             .foregroundStyle(isListening ? Color.red : Color.secondary)

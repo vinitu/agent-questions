@@ -22,7 +22,7 @@ Do not start an Agent Questions session on your own initiative, for one quick qu
 - macOS 26 or later, on the same Mac as the agent, with the user at the keyboard.
 - `command -v agent-questions` must print a path, and Agent Questions.app must be installed for the current user. If either is missing, tell the user: from the source checkout, `make check && make install`. Do not invent answers or call internal Swift code.
 - Python 3 for the helper script that sits next to this file: `scripts/vq_batch.py` (use its full path from the skill folder).
-- **In Codex, run `agent-questions run` and `resume` outside the sandbox.** The `workspace-write` sandbox blocks writing the session store in `~/Library/Application Support/AgentQuestions` (exit `70`) and launching the app through LaunchServices (exit `69`, `kLSNoExecutableErr`, although the app is installed). Ask for escalated permissions for these two commands, or use a session started with `danger-full-access`. Claude Code needs nothing special.
+- **In Codex, run `agent-questions run` and `resume` outside the sandbox.** The `workspace-write` sandbox blocks writing the session store in `~/Library/Application Support/AgentQuestions` (exit `74`) and launching the app through LaunchServices (exit `69`, `kLSNoExecutableErr`, although the app is installed). Ask for escalated permissions for these two commands, or use a session started with `danger-full-access`. Claude Code needs nothing special.
 
 ## Step 1. Decide the questions
 
@@ -69,7 +69,7 @@ Write them as a JSON list to a file, for example `questions.json`:
 python3 "<skill folder>/scripts/vq_batch.py" prepare questions.json
 ```
 
-It checks the list, creates a private temporary directory (mode 700) outside every repository and synced folder, writes `input.json` with a fresh `session_id`, and prints one JSON line with `dir`, `session_id`, `input` and `output`. Keep these values in the current task. Use a fresh batch and directory for every interview. If you supply `--dir`, choose a path that does not exist. Limits are measured in UTF-8 bytes. The entire input may contain 512,000 bytes, a title 200, each prompt and context 10,000, each question ID, source reference or button label 2,000 and each choice ID 500.
+It checks the list, creates a private temporary directory (mode 700) outside every repository and synced folder, writes `input.json` with a fresh `session_id`, and prints one JSON line with `dir`, `session_id`, `input` and `output`. Keep these values in the current task. Use a fresh batch and directory for every interview. If you supply `--dir`, choose a path that does not exist. Limits are measured in UTF-8 bytes. The source list may contain 4,096,000 bytes and the encoded input 512,000 bytes, a title 200, each prompt and context 10,000, each question ID, source reference or button label 2,000 and each choice ID 500.
 
 ## Step 3. Open the interview and wait
 
@@ -98,10 +98,10 @@ agent-questions resume "$session_id"
 When `run` or `resume` exits `0`, or `status` confirms `output_ready`, read the result through the helper:
 
 ```bash
-python3 "<skill folder>/scripts/vq_batch.py" summarize "$dir"
+python3 "<skill folder>/scripts/vq_batch.py" summarize "$dir" --session-id "$session_id"
 ```
 
-It checks that `schema_version` is `1`, that the `session_id` matches the one you started, that the items keep the input question ids and order, that `answer_text` is present exactly for answered items, and that `withdrawn` appears only on questions with `withdraw: true`. It prints the status, the counts and one entry per question. A failure exits `3` and means you must not use the result.
+Pass the session ID saved from prepare. It checks that `schema_version` is `1`, that the `session_id` matches the one you started, that the items keep the input question ids and order, that `answer_text` is present exactly for answered items, and that `withdrawn` appears only on questions with `withdraw: true`. It prints the verified session ID, the status, the counts and one entry per question. A failure exits `3` and means you must not use the result.
 
 ## Step 5. Report and act
 
@@ -130,7 +130,7 @@ When you are done, you may delete your temporary directory `dir` (it holds only 
 | `65` | The input is invalid | Fix `questions.json`, prepare a new batch |
 | `66` | Unknown session or missing input | Check the saved `session_id` and `dir` |
 | `69` | The app is missing or did not start | Tell the user to run `make check && make install` |
-| `73` | The output or session already exists, or another interview holds it | Use `status` and `resume`, never a new batch |
+| `73` | The output or session already exists, or another interview holds it | Read the JSON error (`busy`, `session_exists` or `output_exists`). Check `status` for your saved ID. If busy `run` left no session (66), wait for the other interview to finish and retry `run` with the same input, ID and output. Resume an existing draft. Preserve any existing output. |
 | `74`, `70` | Write failure, internal error | Report it with the exit code |
 | `75` | The window closed or the wait timed out | `resume`; the draft is kept |
 | `130` | The wait was cancelled | `resume` if the user still wants to answer |

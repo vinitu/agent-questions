@@ -106,7 +106,8 @@ public enum ValidationError: Error, Equatable, Sendable, CustomStringConvertible
 }
 
 /// Checks the decoded input against schema version 1 rules and limits.
-public func validateSessionInput(_ input: SessionInput, limits: InputLimits = .standard) throws {
+public func validateSessionInput(_ input: SessionInput, limits: InputLimits = .standard,
+                                 onQuestion: (Int) -> Void = { _ in }) throws {
     guard input.schemaVersion == exchangeSchemaVersion else {
         throw ValidationError.unsupportedSchemaVersion(input.schemaVersion)
     }
@@ -122,7 +123,8 @@ public func validateSessionInput(_ input: SessionInput, limits: InputLimits = .s
     }
 
     var seenIDs = Set<String>()
-    for question in input.questions {
+    for (index, question) in input.questions.enumerated() {
+        onQuestion(index + 1)
         let idBytes = question.id.utf8.count
         guard !question.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw ValidationError.emptyQuestionID
@@ -224,12 +226,56 @@ public func validateSessionInput(_ input: SessionInput, limits: InputLimits = .s
     }
 }
 
-/// Loads and validates input JSON from disk. Size limits are checked before and
-/// after decoding so the launcher never needs to accept an unbounded file into
-/// memory to reject it.
-public func loadSessionInput(from url: URL, limits: InputLimits = .standard) throws -> SessionInput {
+/// Foundation accepts repeated keys. Check decoded names per object before
+/// decoding, including escaped spellings, so other readers see the same data.
+/// JSONDecoder remains responsible for validating the JSON grammar.
+func decodeDocument<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+    let bytes = Array(data)
+    var objects: [Set<String>] = []
+    var i = 0
+    let decoder = JSONDecoder()
+    while i < bytes.count {
+        let start = i
+        let byte = bytes[i]
+        i += 1
+        switch byte {
+        case 0:
+            throw ValidationError.malformedJSON("Expected UTF-8")
+        case 123: objects.append([])
+        case 125: _ = objects.popLast()
+        case 34:
+            while i < bytes.count && bytes[i] != 34 {
+                if bytes[i] == 92 { i += 1 }
+                i += 1
+            }
+            guard i < bytes.count else { throw ValidationError.malformedJSON("Unclosed string") }
+            i += 1
+            let end = i
+            while i < bytes.count && [9, 10, 13, 32].contains(bytes[i]) { i += 1 }
+            if i < bytes.count, bytes[i] == 58, !objects.isEmpty {
+                let key = try decoder.decode(String.self, from: Data(bytes[start..<end]))
+                guard objects[objects.count - 1].insert(key).inserted else {
+                    throw ValidationError.malformedJSON("Duplicate object key")
+                }
+            }
+        default: break
+        }
+    }
+    return try decoder.decode(type, from: data)
+}
+
+/// Read at most one byte past the limit, including on short reads.
+public func loadSessionInput(from url: URL, limits: InputLimits = .standard,
+                             onQuestion: (Int) -> Void = { _ in }) throws -> SessionInput {
     do {
-        let data = try Data(contentsOf: url)
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var data = Data()
+        while data.count <= limits.maxInputBytes {
+            let count = min(65535, limits.maxInputBytes - data.count) + 1
+            guard let chunk = try file.read(upToCount: count), !chunk.isEmpty else { break }
+            data.append(chunk)
+        }
         guard !data.isEmpty else {
             throw ValidationError.emptyFile
         }
@@ -238,11 +284,11 @@ public func loadSessionInput(from url: URL, limits: InputLimits = .standard) thr
         }
         let input: SessionInput
         do {
-            input = try JSONDecoder().decode(SessionInput.self, from: data)
+            input = try decodeDocument(SessionInput.self, from: data)
         } catch let error as DecodingError {
             throw ValidationError.malformedJSON(String(describing: error))
         }
-        try validateSessionInput(input, limits: limits)
+        try validateSessionInput(input, limits: limits, onQuestion: onQuestion)
         return input
     } catch let error as ValidationError {
         throw error

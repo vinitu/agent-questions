@@ -28,6 +28,7 @@ final class FakeSpeech: SpeechCapturing {
     }
     var persistedDeviceUID: String?
     var recordingQuestionID: String?
+    var recoveryAudioFile: String?
     var onTranscript: ((String, String, String) -> Void)?
     var onStateChange: ((SpeechPhase) -> Void)?
     var onLiveText: ((String, String) -> Void)?
@@ -382,7 +383,7 @@ func testAudioConvertersPassthroughAndResample() {
     let same = AudioConverters.convert(
         buffer: buffer, format: format, to: format,
         using: AVAudioConverter(from: format, to: format)!)
-    Harness.check(same.count == 1 && same.first == buffer,
+    Harness.check(same?.count == 1 && same?.first == buffer,
                   "an identical format passes the buffer through")
 
     let source = AVAudioFormat(standardFormatWithSampleRate: 8_000, channels: 1)!
@@ -392,10 +393,10 @@ func testAudioConvertersPassthroughAndResample() {
     let converter = AVAudioConverter(from: source, to: target)
     let converted = AudioConverters.convert(
         buffer: input, format: source, to: target, using: converter!)
-    Harness.check(converted.count == 1 && converted[0].frameLength >= 1_000,
+    Harness.check(converted?.count == 1 && (converted?.first?.frameLength ?? 0) >= 1_000,
                   "resampling to a higher rate keeps and grows the samples")
 
-    let resampled = converted[0]
+    guard let resampled = converted?.first else { return }
     Harness.check(abs(resampled.format.sampleRate - 32_000) < 0.5
         && resampled.format.commonFormat == .pcmFormatFloat32,
                   "the resampled output carries the target float32 format")

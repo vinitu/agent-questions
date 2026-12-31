@@ -133,7 +133,7 @@ package func interviewKeyboardAction(
         return isKeyDown ? once(.digit(digit)) : .forward
     }
     if isKeyDown, let text = interviewPrintableText(characters, allowSpace: false) {
-        return .type(text)
+        return once(.type(text))
     }
     return .forward
 }

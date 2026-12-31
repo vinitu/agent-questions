@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Writes that must never leave a partial file behind. Every persisted file in a
@@ -177,6 +178,13 @@ public struct SessionStore: Sendable, Equatable {
 
     // MARK: Lifecycle
 
+    /// Bind the original question order, references, button labels and prompts.
+    package func inputDigest(_ input: SessionInput) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return Data(SHA256.hash(data: try encoder.encode(input))).base64EncodedString()
+    }
+
     /// Creates the session from validated input and keeps the original output
     /// destination in the state. Throws when the session id was already used.
     public func createSession(
@@ -189,11 +197,12 @@ public struct SessionStore: Sendable, Equatable {
         defer { try? FileManager.default.removeItem(at: staging) }
 
         let now = Date().timeIntervalSince1970
-        let record = SessionRecord(
+        var record = SessionRecord(
             sessionID: input.sessionID, state: .waiting, resultStatus: nil,
             outputPath: outputPath, inputPath: inputPath,
             createdAtUnix: now, updatedAtUnix: now)
 
+        record.inputDigest = try inputDigest(input)
         try AtomicFile.writeJSON(input, to: staging.appendingPathComponent("input.json"))
         try AtomicFile.writeJSON(SessionDraft(sessionID: input.sessionID), to: staging.appendingPathComponent("draft.json"))
         try AtomicFile.writeJSON(record, to: staging.appendingPathComponent("session.json"))
@@ -220,7 +229,7 @@ public struct SessionStore: Sendable, Equatable {
             throw SessionError.sessionNotFound(id.uuidString)
         }
         do {
-            let record = try JSONDecoder().decode(SessionRecord.self, from: Data(contentsOf: url))
+            let record = try decodeDocument(SessionRecord.self, from: Data(contentsOf: url))
             try checkIdentity(record.sessionID, record.schemaVersion, expected: id)
             guard (record.state == .complete) == (record.resultStatus != nil) else {
                 throw SessionError.storeError("Inconsistent completion state")
@@ -233,9 +242,12 @@ public struct SessionStore: Sendable, Equatable {
 
     public func loadInput(_ id: UUID) throws -> SessionInput {
         do {
-            let input = try JSONDecoder().decode(SessionInput.self, from: Data(contentsOf: inputURL(id)))
+            let input = try decodeDocument(SessionInput.self, from: Data(contentsOf: inputURL(id)))
             try checkIdentity(input.sessionID, input.schemaVersion, expected: id)
             try validateSessionInput(input)
+            if let expected = try loadRecord(id).inputDigest, try inputDigest(input) != expected {
+                throw SessionError.storeError("Source questions changed")
+            }
             return input
         } catch {
             throw SessionError.storeError("corrupt input at '\(inputURL(id).path)': \(error)")
@@ -248,7 +260,7 @@ public struct SessionStore: Sendable, Equatable {
             return SessionDraft(sessionID: id)
         }
         do {
-            let draft = try JSONDecoder().decode(SessionDraft.self, from: Data(contentsOf: url))
+            let draft = try decodeDocument(SessionDraft.self, from: Data(contentsOf: url))
             try checkIdentity(draft.sessionID, draft.schemaVersion, expected: id)
             return draft
         } catch {
@@ -260,7 +272,7 @@ public struct SessionStore: Sendable, Equatable {
         let url = resultURL(id)
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         do {
-            let result = try JSONDecoder().decode(SessionResult.self, from: Data(contentsOf: url))
+            let result = try decodeDocument(SessionResult.self, from: Data(contentsOf: url))
             try checkIdentity(result.sessionID, result.schemaVersion, expected: id)
             return result
         } catch {
@@ -334,7 +346,7 @@ public struct SessionStore: Sendable, Equatable {
               let input = try? loadInput(record.sessionID),
               (try? validateSessionResult(result, against: input, allowLegacySubmittedUnanswered: true)) != nil,
               let bytes = try? Data(contentsOf: URL(fileURLWithPath: record.outputPath)),
-              let delivered = try? JSONDecoder().decode(SessionResult.self, from: bytes)
+              let delivered = try? decodeDocument(SessionResult.self, from: bytes)
         else { return false }
         return delivered == result
     }

@@ -57,6 +57,8 @@ agent-questions status <session-id>
 
 Exit codes: `0` success; `64` bad arguments; `65` invalid input; `66` unknown session or missing input file; `69` app missing or failed to launch; `70` internal error; `73` session exists, is held by another writer, or the output file already exists; `74` write failure; `75` the interview closed without submitting or the wait timed out; `130` cancelled by signal.
 
+For exit `73`, stderr contains a JSON object with `error` and `message`. Preserve an existing file on `output_exists`. For `session_exists` or `busy`, check `status` using the requested `session_id`. If a busy `run` left no session (status exits `66`), wait for the other interview to finish and retry `run` with the same input, ID and output. Resume an existing unfinished interview. Both commands check the destination before waiting and again at publication. Lock I/O failures use exit `74`.
+
 Closing the interview releases the waiter and saves the draft. After cancellation, timeout or closure, use `resume` with the same ID. If delivery fails, restore access to the original destination and available disk space, then resume. Preserve any different file at that path. An empty failed launch can be retried after cleanup. The CLI and app use an exclusive file lock for ownership and a separate readiness marker. A PID file alone is treated as stale. Close older versions before upgrading the app and CLI together.
 
 ## Interview App
@@ -118,6 +120,8 @@ The app was called Voice Questions until 2026-12-07 (repository `vinitu/voice-qu
 
 Sessions live in `~/Library/Application Support/AgentQuestions/sessions/<uuid>/` (directories `0700`, files `0600`), outside repositories and synced folders. Each holds `input.json`, `session.json` (state, result status, output path), an atomically saved `draft.json` separate from the final output, and `result.json` once submitted. User content never goes into logs; the CLI prints only counts and paths.
 
+Each new session pins the original ordered questions with a digest. A changed input or an unknown question in the draft stops reopening and leaves the draft intact. Older drafts without a digest require review of existing decisions on first use. Both the CLI and the skill reject duplicate JSON keys. Pass the session ID returned by `prepare` to `vq_batch.py summarize "$dir" --session-id "$session_id"`.
+
 ## Speech
 
 New takes use the macOS default input. The window has no device picker or playback.
@@ -125,6 +129,8 @@ New takes use the macOS default input. The window has no device picker or playba
 The primary engine is `SpeechAnalyzer` + `DictationTranscriber` (`progressiveLongDictation`, `ru-RU`, on-device). It gives the live transcript while you speak and the same final text as `longDictation`. Russian dictation assets must be enabled once per Mac (Системные настройки → Клавиатура → Диктовка). When the dictation pipeline yields nothing, the recorded file is transcribed through `SFSpeechRecognizer` with `requiresOnDeviceRecognition` as the documented fallback. Measurements are recorded in [docs/prototype-evidence.md](docs/prototype-evidence.md).
 
 Every take is bound to its question. Enter moves on at once and the final text lands on its own question when it is ready; a dropped take is ignored. Silence or a failed take shows its error on the question and keeps any earlier answer; the microphone does not reopen there until you press Space. A denied permission or a missing device stops the microphone opening by itself. Draft text is cleaned from dictation-command markup before export.
+
+A take is marked in the draft before capture starts. Text typed during recognition stays separate until the take finishes. After an interruption, check the displayed text before sending. Enter confirms it. If the device failed, any recorded fragment stays local until a new fragment replaces it, you resolve the question or you submit. A partial audio file cannot supply a final answer through fallback recognition.
 
 ## AppleScript Debugging
 

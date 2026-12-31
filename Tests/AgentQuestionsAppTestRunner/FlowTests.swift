@@ -475,9 +475,13 @@ func testSaveFailureShowsAnErrorAndKeepsGoing() throws {
     }
     let model = fixture.model
     try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
-
+    model.handleSpace()
+    Harness.check(fixture.speech.startedQuestionIDs.isEmpty && model.statusIsError,
+                  "a take cannot start without its recovery marker")
+    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
     model.handleSpace()
     fixture.recording()
+    try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
     model.handleSpace()
     fixture.finish("q1", "will not be saved")
     Harness.check(model.statusIsError && model.statusText.hasPrefix("Could not save"),
@@ -649,6 +653,13 @@ func testStageNamesAndTexts() {
 @MainActor
 func runTests() {
     let tests: [@MainActor () throws -> Void] = [
+        testDelayedMicrophoneDecisions,
+        testInterruptedDraftRecovery,
+        testDraftOrigin,
+        testRetakeControls,
+        testRejectedScriptRollback,
+        testCaptureIntegrity,
+        testAudioRecovery,
         testEditingAcrossFailureAndSubmit,
         testQueuedRetryRequiresConfirmation,
         testFailedDecisionDoesNotCancelTake,

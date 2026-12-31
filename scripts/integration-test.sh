@@ -147,6 +147,22 @@ for invalid in inf nan 1e99 -1 0; do
     run_expect 64 "run rejects timeout $invalid" "$CLI" run --input "$WORK/questions.json" --output "$OUT/no.json" --timeout "$invalid"
     run_expect 64 "resume rejects timeout $invalid" "$CLI" resume "$SID" --timeout "$invalid"
 done
+for flag in --input --output --timeout; do
+    run_expect 64 "run rejects repeated $flag" "$CLI" run --input "$WORK/questions.json" \
+        --output "$OUT/no.json" --timeout 1 "$flag" 2
+done
+python3 - "$WORK" "$CLI" <<'PYEOF'
+import json, pathlib, subprocess, sys
+work = pathlib.Path(sys.argv[1])
+batch = json.loads((work / "questions.json").read_text())
+batch["questions"][0]["id"] = batch["questions"][1]["id"] = "PRIVATE_MARK"
+path = work / "duplicate.json"
+path.write_text(json.dumps(batch))
+proc = subprocess.run([sys.argv[2], "run", "--input", str(path), "--output", str(work / "unused")],
+                      capture_output=True)
+assert proc.returncode == 65 and b"Question 2" in proc.stderr and b"PRIVATE_MARK" not in proc.stdout + proc.stderr
+print("ok duplicate question IDs are not logged")
+PYEOF
 run_expect 74 "destination parent is a file" "$CLI" run --input "$WORK/questions.json" --output "$WORK/questions.json/out.json"
 run_expect 66 "run missing input" "$CLI" run --input "$WORK/nope.json" --output "$OUT/a.json"
 
@@ -168,6 +184,9 @@ COUNT="$(find "$STORE" -name session.json 2>/dev/null | wc -l | tr -d ' ')"
 if [ "$COUNT" != "0" ]; then echo "FAIL launch failure left $COUNT sessions" >&2; exit 1; fi
 echo "ok launch failure leaves no session"
 
+mkdir "$STORE/launch.lock.guard"
+run_expect 74 "run reports launch lock I/O" "$CLI" run --input "$WORK/questions.json" --output "$OUT/final.json"
+rmdir "$STORE/launch.lock.guard"
 run_expect 0 "run happy path" "$CLI" run --input "$WORK/questions.json" --output "$OUT/final.json"
 python3 - "$OUT/final.json" <<'PYEOF'
 import json, sys
@@ -220,6 +239,13 @@ run_expect 73 "repeat run refused" "$CLI" run --input "$WORK/questions.json" --o
 run_expect 73 "resume with existing output refused" "$CLI" resume "$SID"
 
 "$CLI" status "$SID" | python3 -c 'import json,sys; assert json.load(sys.stdin)["output_ready"] is True'
+python3 - "$OUT/final.json" <<'PYEOF'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+p.write_text(json.dumps(json.loads(p.read_text()))[:-1] + r', "sta\u0074us":"submitted"}')
+PYEOF
+"$CLI" status "$SID" | python3 -c 'import json,sys; assert not json.load(sys.stdin)["output_ready"]'
+echo "ok status rejects duplicate escaped fields"
 rm "$OUT/final.json"
 "$CLI" status "$SID" | python3 -c 'import json,sys; assert json.load(sys.stdin)["output_ready"] is False'
 echo "ok status distinguishes submission from delivery"
@@ -312,6 +338,14 @@ swiftc -suppress-warnings -o "$SLOW_APP" "$WORK/slowmain.swift"
 
 run_expect 75 "run timeout" env AGENT_QUESTIONS_APP_BUNDLE="$SLOW_APP_BUNDLE" "$CLI" run --input "$WORK/q2.json" --output "$OUT/slow.json" --timeout 1.5
 run_expect 0 "status after timeout exists" "$CLI" status "$SID2"
+touch "$OUT/slow.json"
+run_expect 73 "resume rejects an occupied path while drafting" "$CLI" resume "$SID2" --timeout 1
+rm "$OUT/slow.json"
+mv "$STORE/$SID2/wait.lock.guard" "$WORK/original-wait-guard"
+mkdir "$STORE/$SID2/wait.lock.guard"
+run_expect 74 "resume reports wait lock I/O" "$CLI" resume "$SID2" --timeout 1
+rmdir "$STORE/$SID2/wait.lock.guard"
+mv "$WORK/original-wait-guard" "$STORE/$SID2/wait.lock.guard"
 STATE="$(AGENT_QUESTIONS_STORE_DIR="$STORE" "$CLI" status "$SID2" | python3 -c "import sys,json; print(json.load(sys.stdin)['state'])")"
 if [ "$STATE" != "drafting" ]; then echo "FAIL state after timeout: $STATE" >&2; exit 1; fi
 echo "ok status reports the attached app after timeout"
@@ -341,7 +375,16 @@ BG_PID=""
 RC="${RC:-0}"
 if [ "$RC" != "130" ]; then echo "FAIL cancel: expected 130, got $RC" >&2; exit 1; fi
 echo "ok launcher cancel leaves the session resumable"
-run_expect 73 "another interview is busy" "$CLI" run --input "$WORK/stale.json" --output "$OUT/busy.json"
+rc=0
+"$CLI" run --input "$WORK/stale.json" --output "$OUT/busy.json" 2>"$WORK/busy-error" || rc=$?
+[ "$rc" = 73 ] || exit 1
+python3 - "$WORK/busy-error" "$SID_STALE" <<'PYEOF'
+import json, sys
+error = json.load(open(sys.argv[1]))
+assert error["error"] == "busy" and error["session_id"].lower() == sys.argv[2].lower()
+print("ok another interview is busy and diagnostics identify only the requested ID")
+PYEOF
+run_expect 66 "busy launch leaves the requested ID free to retry" "$CLI" status "$SID_STALE"
 "$CLI" resume "$SID2" --timeout 60 >"$WORK/resume-close.log" 2>&1 &
 BG_PID=$!
 for _ in $(seq 1 50); do
@@ -364,6 +407,11 @@ echo "ok closing the interview promptly releases the waiting CLI"
 STATE="$(AGENT_QUESTIONS_STORE_DIR="$STORE" "$CLI" status "$SID2" | python3 -c "import sys,json; print(json.load(sys.stdin)['state'])")"
 if [ "$STATE" != "waiting" ]; then echo "FAIL state after cancel: $STATE" >&2; exit 1; fi
 echo "ok cancelled session still resumable"
+mv "$STORE/launch.lock.guard" "$WORK/original-launch-guard"
+mkdir "$STORE/launch.lock.guard"
+run_expect 74 "resume reports launch lock I/O" "$CLI" resume "$SID2" --timeout 1
+rmdir "$STORE/launch.lock.guard"
+mv "$WORK/original-launch-guard" "$STORE/launch.lock.guard"
 
 # A drafting record with only a dead app lock represents a closed interview.
 # resume must reclaim it, reopen the app, and preserve the original destination.

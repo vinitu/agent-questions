@@ -299,7 +299,7 @@ func testEditingAcrossFailureAndSubmit() throws {
     m.requestCommit()
     f.keyboard.onErasePending?()
     let draft = try f.draft()
-    Harness.check(draft.entries["q1"]?.text == "after 2 suffix", "Backspace cannot change a pending submission")
+    Harness.check(draft.entries["q1"]?.text == "after 2" && draft.entries["q1"]?.pendingText == "suffix", "Backspace cannot change a pending submission")
     f.finish("q1", "final")
     let result = try f.result()
     Harness.check(result?.items[0].answerText == "final suffix", "the submitted suffix is unchanged")

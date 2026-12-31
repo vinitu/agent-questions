@@ -20,7 +20,7 @@ func testPendingInputSurvivesNavigationAndSubmit() throws {
     keyboard.onType?(" 12")
     keyboard.onErasePending?()
     let saved = try fixture.draft()
-    Harness.check(saved.entries["q1"]?.text == "plus 1", "typed suffix autosaves before transcription")
+    Harness.check(saved.entries["q1"]?.pendingText == "plus 1", "typed suffix autosaves before transcription")
     keyboard.onEnter?()
     keyboard.onType?("second")
     keyboard.onEnter?()
