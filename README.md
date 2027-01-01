@@ -1,18 +1,60 @@
 # Agent Questions
 
-Agent Questions is a native macOS app where an AI agent asks the user a batch of questions and gets the answers back. The user answers each question in Russian by voice, with an answer button, or by typing. Voice uses the local microphone and on-device speech recognition. The app returns the answers to the agent when the user sends the batch; questions left without an answer are sent as `unanswered`.
+**Give your AI agent the answers it needs without turning your conversation into a long questionnaire.**
 
-The typed and voice interview pipeline is implemented: the CLI validates a question batch, opens one SwiftUI interview window, and returns answers when the user sends the batch. The window is described in [Interview App](#interview-app) and the [mockup](docs/interview-mockup.html); the earlier Space-only design is kept in the [interview plan](docs/space-only-interview-plan.md). The app, session protocol, and agent integration are specified in [Requirements](docs/requirements.md). The build sequence is in the [Implementation Plan](docs/implementation-plan.md).
+Agent Questions is a native macOS app for collecting a batch of decisions from a person. The agent prepares the questions and opens a single window. You answer by voice, choose a button or type, then send the answers back together.
+
+![Agent Questions window showing a question with answer choices and the remaining questions in a sidebar](docs/screenshots/questions.png)
+
+## Why Agent Questions?
+
+An agent often needs several decisions before it can continue. Asking them one at a time interrupts the task, while a long message full of questions is hard to navigate and easy to answer incompletely. This app gives those questions a dedicated place: you can see the list, move between questions, and answer each in the way that suits it.
+
+- **Speak, choose or type.** Use the microphone for an open answer or press a number to choose an option.
+- **See your progress.** The sidebar shows each question and its current status. You can return to an earlier answer before sending.
+- **Send one result.** The agent receives the original questions in order, together with the decisions you send. Unanswered questions remain marked as unanswered.
+- **Keep control.** The app saves a local draft. Closing the window does not send answers, and an interrupted agent can resume the same session.
+- **Run speech recognition on your Mac.** Russian dictation uses Apple's on-device speech APIs. Audio and session files stay local. The agent receives the answers you send.
+
+![Agent Questions window with answered questions, answer previews and a selected option](docs/screenshots/answered.png)
+
+*Screenshots show a synthetic interview with example questions and answers.*
+
+## How it works
+
+1. An agent prepares a list of questions and starts an interview through the CLI.
+2. You answer in the app. The microphone opens automatically on an unanswered question without buttons. **Space** pauses or restarts it, **Enter** moves to the next question, and number keys choose options.
+3. You send the batch by pressing **Enter** on the **Send** row or with **⌘↩**. The agent validates the result and continues the task.
+
+The app currently supports macOS 26 or later on Apple silicon and Russian speech recognition. Questions and typed answers may be written in other languages. See [Speech](#speech) for microphone permissions and Russian dictation setup.
+
+[Get started](#build-and-run) · [Connect an agent](#install-for-agents) · [Keyboard controls](#interview-app) · [CLI reference](#agent-exchange-cli) · [Requirements](docs/requirements.md)
 
 ## Build and Run
 
 Use macOS 26 or later and the Swift 6.2+ toolchain from Xcode or its Command Line Tools. The app bundle is ad hoc signed on the build Mac. A local build needs no Apple developer account.
 
 ```sh
-make check
-make run
-swift run agent-questions --help
+make check && make install
+~/.local/bin/agent-questions --help
 ```
+
+To try a synthetic two-question interview, create a fresh session ID and run the installed CLI:
+
+```sh
+work="$(mktemp -d)" || exit 1
+python3 - "$work" <<'PYEXAMPLE'
+import json, pathlib, sys, uuid
+
+work = pathlib.Path(sys.argv[1])
+questions = json.loads(pathlib.Path("Examples/questions.json").read_text())
+questions["session_id"] = str(uuid.uuid4())
+(work / "questions.json").write_text(json.dumps(questions, ensure_ascii=False))
+PYEXAMPLE
+~/.local/bin/agent-questions run --input "$work/questions.json" --output "$work/answers.json"
+```
+
+Answer in the window, select the **Send** row, and press **Enter**. The CLI writes the result to `"$work/answers.json"`. The example uses synthetic data. A real agent can use the [shared skill](skills/agent-questions/SKILL.md) to prepare and validate batches.
 
 `make check` builds both products, runs the core, app state machine, AppKit keyboard and capture tests, validates the shared agent skill contract, exercises the CLI, runs a hermetic CLI integration suite (`scripts/integration-test.sh`: LaunchServices attachment, stale-app rejection, cancellation during attachment, stub-app round trips, timeout, cancel, second-writer and closed-draft recovery in a temporary store via `$AGENT_QUESTIONS_STORE_DIR`) and verifies the signature of `dist/Agent Questions.app`.
 
@@ -96,7 +138,7 @@ To let it open by itself on questions with buttons too:
 defaults write com.vinitu.agentquestions AutoListenOnButtons -bool true
 ```
 
-The result is bound to the session: `schema_version`, the matching `session_id`, the ordered source questions with all original fields, and `answer_text` only for `answered` items. A button answer also has `choice_id` (`yes`, `no` or the choice id). Withdrawn questions arrive as `withdrawn`.
+The result is bound to the session: `schema_version`, the matching `session_id`, the ordered source questions with all original fields, and `answer_text` for every item, with a value of `null` unless the item is `answered`. A button answer also has `choice_id` (`yes`, `no` or the choice id). Withdrawn questions arrive as `withdrawn`.
 
 ### Answer buttons
 
