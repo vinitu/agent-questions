@@ -55,6 +55,14 @@ public struct SessionRecord: Codable, Equatable, Sendable {
     public var schemaVersion: Int
     public var sessionID: UUID
     public var inputDigest: String?
+    public var resultDigest: String?
+    /// Unique per launch, retained after a quick close so the waiter can
+    /// distinguish a successful attachment from a process that never opened.
+    public var attachmentID: UUID?
+
+    public var allowsLegacySubmitted: Bool {
+        state == .complete && inputDigest == nil && resultDigest == nil
+    }
     public var state: SessionState
     /// The committed result status when `state == .complete`.
     public var resultStatus: CommittedStatus?
@@ -81,6 +89,8 @@ public struct SessionRecord: Codable, Equatable, Sendable {
         case schemaVersion = "schema_version"
         case sessionID = "session_id"
         case inputDigest = "input_digest"
+        case resultDigest = "result_digest"
+        case attachmentID = "attachment_id"
         case state
         case resultStatus = "result_status"
         case outputPath = "output_path"
@@ -113,6 +123,8 @@ public struct DraftEntry: Codable, Equatable, Sendable {
     public var needsReview: Bool?
     /// A replacement is provisional until the final transcript arrives.
     public var takeInProgress: Bool?
+    public var activeAudioFile: String?
+    public var reviewDecision: Bool?
     public var pendingText: String?
 
     public init(state: DraftEntryState, text: String?, updatedAtUnix: Double,
@@ -132,6 +144,8 @@ public struct DraftEntry: Codable, Equatable, Sendable {
         case choiceID = "choice_id"
         case needsReview = "needs_review"
         case takeInProgress = "take_in_progress"
+        case activeAudioFile = "active_audio_file"
+        case reviewDecision = "review_decision"
         case pendingText = "pending_text"
     }
 }
@@ -200,6 +214,14 @@ public final class SessionLock: @unchecked Sendable {
             && held.st_dev == current.st_dev && held.st_ino == current.st_ino
     }
 
+    public func checkOwnership() throws {
+        try mutex.withLock {
+            guard ownsCurrentGuard(descriptor), markerPID() == getpid() else {
+                throw SessionError.notTheWriter(fileURL.lastPathComponent)
+            }
+        }
+    }
+
     public func markReady() throws {
         mutex.lock()
         defer { mutex.unlock() }
@@ -215,11 +237,17 @@ public final class SessionLock: @unchecked Sendable {
         let fd = open(fileURL.path + ".guard", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
         guard fd >= 0 else { throw SessionError.storeError("Cannot open session lock (\(errno))") }
         do {
-            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else {
-                if errno == EWOULDBLOCK {
+            // A liveHolder probe briefly holds LOCK_SH. Only fail after
+            // giving concurrent readers a chance to release their descriptors.
+            let deadline = ProcessInfo.processInfo.systemUptime + 0.1
+            while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+                guard errno == EWOULDBLOCK else {
+                    throw SessionError.storeError("Cannot lock session (\(errno))")
+                }
+                if ProcessInfo.processInfo.systemUptime >= deadline {
                     throw SessionError.sessionBusy(fileURL.lastPathComponent, pid: liveHolder() ?? 0)
                 }
-                throw SessionError.storeError("Cannot lock session (\(errno))")
+                usleep(2_000)
             }
             guard ownsCurrentGuard(fd) else { throw SessionError.notTheWriter(fileURL.lastPathComponent) }
             if unlink(readyURL.path) != 0 && errno != ENOENT {

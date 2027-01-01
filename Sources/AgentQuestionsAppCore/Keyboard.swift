@@ -18,6 +18,7 @@ package enum InterviewKeyboardAction: Equatable {
     /// Backspace / Forward Delete outside the answer field.
     case withdraw
     case erasePending
+    case paste
     /// A printable key outside the answer field: start typing with it.
     case type(String)
 }
@@ -88,27 +89,29 @@ package func interviewKeyboardAction(
     if isReturn, modifiers.command, !modifiers.control, !modifiers.option {
         return once(.submit)
     }
-    if awaitingEditor, !modifiers.isChord {
-        if keyCode == 51 || keyCode == 117 { return once(.erasePending) }
-        if isReturn && modifiers.shift { return once(.type("\n")) }
-        if isKeyDown, let text = interviewPrintableText(characters, allowSpace: true) {
-            return .type(text)
+    if awaitingEditor || (isEditing && !isTextEditor) {
+        if modifiers.command && !modifiers.control && !modifiers.option && !modifiers.shift && keyCode == 9 {
+            return once(.paste)
+        }
+        if !modifiers.command && !modifiers.control {
+            if !modifiers.option {
+                if keyCode == 51 || keyCode == 117 { return once(.erasePending) }
+                if isReturn && modifiers.shift { return once(.type("\n")) }
+            }
+            if isKeyDown, let text = interviewPrintableText(characters, allowSpace: true) {
+                return .type(text)
+            }
         }
     }
     if isTextEditor {
-        if keyCode == 53 { return isKeyDown ? .escape : .forward }
+        if keyCode == 53 { return isKeyDown ? once(.escape) : .forward }
         if isReturn, !modifiers.isChord, !modifiers.shift { return once(.enter) }
         return .forward // Shift-Return makes a new line; the rest is text
     }
     if modifiers.isChord { return .forward }
     if isEditing {
-        // Editing started but the field has no focus yet: keep the keys.
-        if keyCode == 51 { return once(.erasePending) }
-        if keyCode == 53 { return isKeyDown ? .escape : .forward }
+        if keyCode == 53 { return once(.escape) }
         if isReturn, !modifiers.shift { return once(.enter) }
-        if isKeyDown, let text = interviewPrintableText(characters, allowSpace: true) {
-            return .type(text)
-        }
         return .forward
     }
 
@@ -123,7 +126,7 @@ package func interviewKeyboardAction(
         if modifiers.shift { return .forward }
         return once(.enter)
     case 53:
-        return isKeyDown ? .escape : .forward
+        return isKeyDown ? once(.escape) : .forward
     case 51, 117: // Backspace, Forward Delete
         return once(.withdraw)
     default:
@@ -228,6 +231,8 @@ package final class KeyboardRouter: KeyboardRouting {
         case .digit(let number): onDigit?(number)
         case .withdraw: onWithdraw?()
         case .erasePending: onErasePending?()
+        case .paste:
+            if let text = NSPasteboard.general.string(forType: .string) { onType?(text) }
         case .type(let text): onType?(text)
         }
         return nil

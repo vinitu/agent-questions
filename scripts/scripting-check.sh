@@ -102,6 +102,7 @@ os 'withdraw question'
 chk "$(os 'get selected row')" "2" "withdraw question moves on"
 os 'move up'
 quiet "q1 withdrawn" "withdrawn"
+chk "$(os 'get answer text')" "" "a withdrawn answer is hidden from scripting"
 os 'withdraw question'
 chk "$(os 'get selected row')" "1" "bringing a question back stays on it"
 quiet "q1 back" "answered"

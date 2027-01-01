@@ -181,7 +181,7 @@ func testRejectedScriptRollback() throws {
     Harness.check(result?.items.first?.answerText == "earlier", "a rejected edit is never sent")
 }
 
-private func sample(_ rate: Double = 16_000) -> AVAudioPCMBuffer {
+func sample(_ rate: Double = 16_000) -> AVAudioPCMBuffer {
     let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1)!
     let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1024)!
     buffer.frameLength = 1024

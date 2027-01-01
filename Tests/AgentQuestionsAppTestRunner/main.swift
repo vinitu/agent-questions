@@ -41,9 +41,10 @@ final class FakeSpeech: SpeechCapturing {
     var cleanupCount = 0
 
     func refreshDevices() { refreshCount += 1 }
-    func startRecording(questionID: String) {
+    func startRecording(questionID: String, audioID: UUID) {
         // The real controller ignores a start while it is busy.
         guard !phase.isBusy else { return }
+        recoveryAudioFile = nil
         startedQuestionIDs.append(questionID)
         recordingQuestionID = questionID
         phase = .starting
@@ -194,7 +195,8 @@ func testPrepareFailuresAndCompletedSession() throws {
     enum SyntheticWriteFailure: Error { case expected }
     var operationSawOwnedLock = false
     do {
-        _ = try withSessionAppLock(store: lockFixture.store, sessionID: lockFixture.input.sessionID) {
+        _ = try withSessionAppLock(store: lockFixture.store, sessionID: lockFixture.input.sessionID) { lock in
+            try lock.checkOwnership()
             operationSawOwnedLock = lockFixture.store.appLock(lockFixture.input.sessionID).liveHolder()
                 == ProcessInfo.processInfo.processIdentifier
             throw SyntheticWriteFailure.expected

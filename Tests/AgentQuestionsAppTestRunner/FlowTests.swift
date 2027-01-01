@@ -653,6 +653,9 @@ func testStageNamesAndTexts() {
 @MainActor
 func runTests() {
     let tests: [@MainActor () throws -> Void] = [
+        testQueuedRetakeAndPause, testPendingKeysAcrossQuestions, testReviewingWithdrawals,
+        testDraftAndWriterLoss, testHiddenInterview, testAudioRecoveryAndDisposal,
+        testCaptureHealthAndBuffering, testStoredResultIntegrity, testStatusReaderContention,
         testDelayedMicrophoneDecisions,
         testInterruptedDraftRecovery,
         testDraftOrigin,

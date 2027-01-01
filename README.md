@@ -53,7 +53,7 @@ agent-questions status <session-id>
 
 - `run` validates the input (schema version 1, `ru-RU`, unique non-empty question ids, size limits), creates the session, records the output destination in the session state, opens the signed app with `--session <id>` and waits. On submission it writes the result atomically to the output path — exactly once; an existing output file is never overwritten.
 - `resume` finds a session by id and waits on its original output destination, even if the first launcher was interrupted or timed out. If an unfinished session has no live app holder, it reopens the signed app for that session; if the app is still open, it waits on the existing session. Only one CLI waiter can hold a session at a time.
-- `status` prints one machine-readable JSON line: `session_id`, `state` (`waiting`, `drafting`, `submitted`, `partial`), `result_status`, `output_path`, `output_ready` and `holder_pid`. The app publishes `drafting` only once the draft has loaded. A `submitted` or `partial` session has an internal result. Wait for CLI success or `output_ready: true` before reading the destination. This flag compares the delivered result with the validated session result.
+- `status` prints one machine-readable JSON line: `session_id`, `state` (`waiting`, `drafting`, `submitted`, `partial`), `result_status`, `output_path`, `output_ready` and `holder_pid`. The app publishes `drafting` only once the draft has loaded. A `submitted` or `partial` session has an internal result. Wait for CLI success or `output_ready: true` before reading the destination. This flag compares the delivered result with the validated session result. New commits also pin the exact internal result bytes. The `legacy_submitted` flag identifies a submitted result from before source and result digests. Only those sessions can use the helper’s `--legacy-submitted` compatibility option.
 
 Exit codes: `0` success; `64` bad arguments; `65` invalid input; `66` unknown session or missing input file; `69` app missing or failed to launch; `70` internal error; `73` session exists, is held by another writer, or the output file already exists; `74` write failure; `75` the interview closed without submitting or the wait timed out; `130` cancelled by signal.
 
@@ -77,6 +77,8 @@ The microphone opens by itself on a question that has no answer yet and no answe
 | Escape | Drop the current take. In the answer field: leave the field. |
 | Up/Down | Select a row. |
 | Command-Return | Send from anywhere. |
+
+Hiding or minimizing the interview stops capture and cancels queued microphone starts. The current transcription can finish in the background. Press Space to resume a paused take on the same row. Escape during transcription after Space discards that replacement. Escape during a pending text edit dismisses the editor and keeps the words.
 
 Pressing Space during transcription of the previous question queues the microphone for the selected question. Space again cancels the request. Clicking a live transcript opens the editor after the final words arrive. If a recording fails, the app keeps the previous text and flags that question for review. Retry, edit, choose a button or press Enter to keep the displayed answer or leave it unanswered. Moving away preserves the warning, including after reopening the draft. Closing during a recording waits for the final words and their save. A failed close keeps the interview available for correction.
 

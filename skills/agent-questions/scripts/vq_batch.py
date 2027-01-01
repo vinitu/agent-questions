@@ -5,7 +5,7 @@
       Build the version-1 input file from a simple list of questions, in a new
       private directory, and print where everything is.
 
-  vq_batch.py summarize DIR --session-id UUID
+  vq_batch.py summarize DIR --session-id UUID [--legacy-submitted]
       Check the result file of a finished interview against its input and print
       a compact summary of the answers.
 
@@ -39,13 +39,17 @@ def fail(message, code=2):
     raise SystemExit(code)
 
 
+def nonblank(value):
+    return isinstance(value, str) and bool(value.replace("\u200b", "").strip())
+
+
 def text_field(raw, key, index, required=False):
     value = raw.get(key)
     if value is None:
         if required:
             fail(f"question {index}: '{key}' is required")
         return None
-    if not isinstance(value, str) or not value.strip():
+    if not nonblank(value):
         fail(f"question {index}: '{key}' must be a nonblank string")
     if key not in ("id", "source_ref"):
         value = value.strip()
@@ -72,7 +76,7 @@ def build_choices(raw, index):
             choice = {"id": item["id"], "label": item["label"].strip()}
         else:
             fail(f"question {index}: a choice is a string or an object with id and label")
-        if not choice["id"].strip() or not choice["label"]:
+        if not nonblank(choice["id"]) or not nonblank(choice["label"]):
             fail(f"question {index}: a choice has an empty id or label")
         if len(choice["id"].encode()) > 500 or len(choice["label"].encode()) > MAX_LABEL_BYTES:
             fail(f"question {index}: choice id or label too long")
@@ -89,6 +93,8 @@ def build_choices(raw, index):
 def build_question(index, raw):
     if not isinstance(raw, dict):
         fail(f"question {index}: must be an object")
+    if any(value is None for value in raw.values()):
+        fail(f"question {index}: omit optional fields instead of null")
     unknown = sorted(set(raw) - QUESTION_KEYS)
     if unknown:
         fail(f"question {index}: unknown fields")
@@ -109,7 +115,7 @@ def build_question(index, raw):
             continue
         if label is True:
             question[key] = True
-        elif isinstance(label, str) and label.strip():
+        elif nonblank(label):
             if len(label.strip().encode("utf-8")) > MAX_LABEL_BYTES:
                 fail(f"question {index}: the '{key}' label is too long")
             question[key] = label.strip()
@@ -129,7 +135,8 @@ def build_question(index, raw):
 def same_session(left, right):
     """Session ids are UUIDs: the app writes them in capitals, so compare the values."""
     try:
-        return uuid.UUID(str(left)) == uuid.UUID(str(right))
+        return (isinstance(left, str) and isinstance(right, str)
+                and str(uuid.UUID(left)) == left.lower() == right.lower())
     except ValueError:
         return False
 
@@ -202,6 +209,9 @@ def summarize(args):
         if (not isinstance(data, dict) or type(data.get("schema_version")) is not int
                 or data["schema_version"] != SCHEMA_VERSION):
             fail("expected a schema version 1 object", 3)
+    if set(source) != {"schema_version", "session_id", "locale", "questions"} or set(result) != {
+            "schema_version", "session_id", "status", "items"}:
+        fail("unexpected document fields", 3)
     if (source.get("locale") != LOCALE or not isinstance(source.get("questions"), list)
             or not source["questions"] or not all(isinstance(q, dict) for q in source["questions"])):
         fail("invalid source questions", 3)
@@ -220,7 +230,10 @@ def summarize(args):
     counts = {"answered": 0, "withdrawn": 0, "skipped": 0, "unanswered": 0}
     summary = []
     for question, item in zip(questions, items):
-        if not isinstance(item, dict) or item.get("question") != question:
+        # Python considers True == 1. Compare typed JSON values instead.
+        if (not isinstance(item, dict)
+                or set(item) - {"question", "answer_state", "answer_text", "choice_id"}
+                or json.dumps(item.get("question"), sort_keys=True) != json.dumps(question, sort_keys=True)):
             fail("the result must preserve the original questions and order", 3)
         state = item.get("answer_state")
         if not isinstance(state, str) or state not in counts:
@@ -228,7 +241,7 @@ def summarize(args):
         text = item.get("answer_text")
         if "answer_text" not in item or (text is not None) != (state == "answered"):
             fail("answer_text must be present exactly for answered items", 3)
-        if state == "answered" and (not isinstance(text, str) or not text.strip()):
+        if state == "answered" and not nonblank(text):
             fail("an answer must have nonblank text", 3)
         if "choice_id" in item:
             buttons = {c["id"]: c["label"] for c in question.get("choices", [])}
@@ -251,6 +264,8 @@ def summarize(args):
         summary.append(entry)
     # Match the CLI's read-only compatibility with older completed batches.
     if status == "submitted" and counts["unanswered"]:
+        if not args.legacy_submitted:
+            fail("submitted result has unanswered questions", 3)
         status = "partial"
     if status == "partial" and not counts["unanswered"]:
         fail("the result status does not match the unanswered questions", 3)
@@ -268,9 +283,15 @@ def main():
     prepare_parser.set_defaults(run=prepare)
     summarize_parser = sub.add_parser("summarize")
     summarize_parser.add_argument("dir")
-    summarize_parser.add_argument("--session-id", required=True)
+    summarize_parser.add_argument("--session-id", required=True, action="append")
+    summarize_parser.add_argument("--legacy-submitted", action="store_true",
+                                  help="read known pre-digest results with the old submitted status")
     summarize_parser.set_defaults(run=summarize)
     args = parser.parse_args()
+    if args.command == "summarize":
+        if len(args.session_id) != 1:
+            fail("--session-id must be supplied exactly once")
+        args.session_id = args.session_id[0]
     try:
         args.run(args)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError) as error:

@@ -166,6 +166,10 @@ public struct Question: Codable, Equatable, Sendable {
                     codingPath: decoder.codingPath,
                     debugDescription: "A question requires the keys id and prompt."))
         }
+        for key in container.allKeys where try container.decodeNil(forKey: key) {
+            throw DecodingError.dataCorruptedError(forKey: key, in: container,
+                                                   debugDescription: "Omit unused question fields")
+        }
         self.id = id
         self.title = try container.decodeIfPresent(String.self, forKey: .title)
         self.prompt = prompt
@@ -296,7 +300,7 @@ public struct ResultItem: Codable, Equatable, Sendable {
         // `answer_text` must be present but may be null; `decode(String?.self)`
         // returns nil for an explicit null while keeping the key required.
         self.answerText = try container.decode(String?.self, forKey: .answerText)
-        self.choiceID = try container.decodeIfPresent(String.self, forKey: .choiceID)
+        self.choiceID = container.contains(.choiceID) ? try container.decode(String.self, forKey: .choiceID) : nil
         self.question = question
         self.answerState = answerState
     }
@@ -336,6 +340,15 @@ public struct SessionResult: Codable, Equatable, Sendable {
         case sessionID = "session_id"
         case status
         case items
+    }
+
+    public init(from decoder: Decoder) throws {
+        try rejectUnknownKeys(from: decoder, as: CodingKeys.self)
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        schemaVersion = try container.decode(Int.self, forKey: .schemaVersion)
+        sessionID = try container.decode(UUID.self, forKey: .sessionID)
+        status = try container.decode(ResultStatus.self, forKey: .status)
+        items = try container.decode([ResultItem].self, forKey: .items)
     }
 
     public func encode(to encoder: Encoder) throws {

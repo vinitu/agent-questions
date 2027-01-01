@@ -11,6 +11,8 @@ import AgentQuestionsCore
 
 struct RootView: View {
     @Binding var model: SessionViewModel?
+    @State private var minimized = false
+    @State private var hidden = false
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -39,6 +41,24 @@ struct RootView: View {
         }
         .onAppear {
             loadSessionFromLaunchArguments()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willHideNotification)) { _ in
+            hidden = true
+            model?.setWindowVisible(false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didUnhideNotification)) { _ in
+            hidden = false
+            model?.setWindowVisible(!minimized)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willMiniaturizeNotification)) { note in
+            guard (note.object as? NSWindow)?.canBecomeMain == true else { return }
+            minimized = true
+            model?.setWindowVisible(false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didDeminiaturizeNotification)) { note in
+            guard (note.object as? NSWindow)?.canBecomeMain == true else { return }
+            minimized = false
+            model?.setWindowVisible(!hidden)
         }
         .onDisappear {
             guard let current = model else { return }
@@ -72,7 +92,11 @@ struct RootView: View {
         }
         let quiet = ProcessInfo.processInfo.environment["AGENT_QUESTIONS_DISABLE_AUTO_LISTEN"] == "1"
         let prepared = quiet ? SessionViewModel(autoListen: false) : SessionViewModel()
-        prepared.prepare(sessionID: id)
+        let attachment = arguments.firstIndex(of: "--attachment").flatMap { index in
+            arguments.indices.contains(index + 1) ? UUID(uuidString: arguments[index + 1]) : nil
+        }
+        hidden = NSApp.isHidden
+        prepared.prepare(sessionID: id, attachmentID: attachment, visible: !hidden && !minimized)
         model = prepared
         InterviewScriptingRegistry.shared.model = prepared
         NSApp.activate(ignoringOtherApps: true)
@@ -95,7 +119,14 @@ private struct InterviewContentView: View {
             sidebar
                 .frame(minWidth: 260, idealWidth: 300, maxWidth: 380)
             VStack(spacing: 0) {
-                if model.isSubmissionSelected {
+                if model.writerLost {
+                    ScrollView {
+                        Text(model.unsavedAnswers)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding()
+                    }
+                } else if model.isSubmissionSelected {
                     ScrollView { sendPlaceholder }
                         .scrollBounceBehavior(.basedOnSize)
                 } else if let question = model.currentQuestion {
@@ -112,7 +143,7 @@ private struct InterviewContentView: View {
                 footer
             }
             .frame(minWidth: 500, maxWidth: .infinity, maxHeight: .infinity)
-            .disabled(!model.canAct)
+            .disabled(!model.canAct && !model.writerLost)
         }
     }
 

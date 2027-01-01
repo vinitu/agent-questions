@@ -78,6 +78,15 @@ let inputURL = URL(fileURLWithPath: directory + "/input.json")
 let inputData = try! Data(contentsOf: inputURL)
 let input = try! JSONSerialization.jsonObject(with: inputData) as! [String: Any]
 let questions = input["questions"] as! [[String: Any]]
+if questions.first?["source_ref"] as? String == "integration/quick-close" {
+    let path = URL(fileURLWithPath: directory + "/session.json")
+    var record = try! JSONSerialization.jsonObject(with: Data(contentsOf: path)) as! [String: Any]
+    record["state"] = "drafting"
+    record["attachment_id"] = args[args.firstIndex(of: "--attachment")! + 1]
+    try! FileManager.default.removeItem(atPath: directory + "/app.lock")
+    try! JSONSerialization.data(withJSONObject: record).write(to: path, options: .atomic)
+    exit(0)
+}
 let half = questions.count / 2
 
 var items: [[String: Any]] = []
@@ -131,6 +140,8 @@ def question(i, kind):
     q = {"id": f"iq{i:02d}", "prompt": f"Integration question {i}"}
     if kind == "choice":
         q["choices"] = [{"id": "a", "label": "First"}, {"id": "b", "label": "Second"}]
+    if i == 1:
+        q.update(yes=True, source_ref="caf\u00e9")
     if i % 3 == 0:
         q["source_ref"] = f"integration/{i}"
     return q
@@ -201,6 +212,17 @@ assert items[2]["question"].get("source_ref") == "integration/3"
 print("ok result binding preserved")
 PYEOF
 
+python3 - "$WORK" <<'PYEOF'
+import json, pathlib, sys, uuid
+work = pathlib.Path(sys.argv[1])
+batch = json.loads((work / "questions.json").read_text())
+batch["session_id"] = str(uuid.uuid4())
+batch["questions"][0]["source_ref"] = "integration/quick-close"
+(work / "quick.json").write_text(json.dumps(batch))
+PYEOF
+run_expect 75 "immediate close after attaching" "$CLI" run --input "$WORK/quick.json" --output "$OUT/quick-out.json" --timeout 1
+[ ! -e "$OUT/quick-out.json" ] || exit 1
+
 # A successful run can return before the just-submitted app process exits.
 # Starting another run during that short window should wait for termination.
 SID_DELAY="$(python3 -c "import json,uuid; d=json.load(open('$WORK/questions.json')); d['session_id']=str(uuid.uuid4()); d['questions'][0]['source_ref']='integration/delayed-exit'; json.dump(d, open('$WORK/delayed-exit.json','w')); print(d['session_id'])")"
@@ -239,6 +261,49 @@ run_expect 73 "repeat run refused" "$CLI" run --input "$WORK/questions.json" --o
 run_expect 73 "resume with existing output refused" "$CLI" resume "$SID"
 
 "$CLI" status "$SID" | python3 -c 'import json,sys; assert json.load(sys.stdin)["output_ready"] is True'
+python3 - "$CLI" "$WORK" "$SID" <<'PYEOF'
+import json, pathlib, subprocess, sys
+cli, root, sid = sys.argv[1:]
+work = pathlib.Path(root)
+helper = "skills/agent-questions/scripts/vq_batch.py"
+original = (work / "questions.json").read_text()
+(work / "input.json").write_text(original)
+output = work / "final.json"
+valid = output.read_text()
+def verify(raw, expected):
+    output.write_text(raw)
+    (work / "answers.json").write_text(raw)
+    ready = json.loads(subprocess.check_output([cli, "status", sid]))["output_ready"]
+    summary = subprocess.run([sys.executable, helper, "summarize", root, "--session-id", sid],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    assert ready is expected and summary.returncode == (0 if expected else 3), (ready, summary.returncode, raw[:50])
+verify(valid, True)
+for target, field, value in [
+    ("item", "choice_id", None), ("question", "title", None), ("root", "schema_version", 1.0),
+    ("question", "yes", 1), ("item", "extra", 1), ("root", "extra", 1),
+    ("root", "session_id", sid.replace("-", "")),
+    ("question", "source_ref", "cafe\u0301"), ("question", "withdraw", False),
+]:
+    data = json.loads(valid)
+    item = data["items"][0]
+    {"root": data, "item": item, "question": item["question"]}[target][field] = value
+    verify(json.dumps(data), False)
+verify(valid.rstrip()[:-1] + ", }", False)
+output.write_text(valid)
+for field, value in [("prompt", "\u200b"), ("id", "\u200b"), ("choices", []), ("source_ref", " "),
+                     ("context", " "), ("withdraw", False), ("title", None), ("yes", 1)]:
+    data = json.loads(original)
+    data["questions"][0][field] = value
+    invalid = work / "invalid.json"
+    invalid.write_text(json.dumps(data))
+    raw = work / "raw.json"
+    raw.write_text(json.dumps(data["questions"]))
+    for command, code in [([cli, "run", "--input", str(invalid), "--output", str(work / "invalid-out.json")], 65),
+                          ([sys.executable, helper, "prepare", str(raw), "--dir", str(work / "invalid")], 2)]:
+        check = subprocess.run(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        assert check.returncode == code, (field, check.returncode)
+print("ok CLI and helper agree on source and result validation")
+PYEOF
 python3 - "$OUT/final.json" <<'PYEOF'
 import json, pathlib, sys
 p = pathlib.Path(sys.argv[1])
@@ -332,6 +397,10 @@ Thread.sleep(forTimeInterval: 2)
 try! Data("\(getpid())\n".utf8).write(to: directory.appendingPathComponent("app.lock.ready"))
 try! Data("\(ProcessInfo.processInfo.processIdentifier)\n".utf8)
     .write(to: directory.appendingPathComponent("test-app.pid"))
+let path = directory.appendingPathComponent("session.json")
+var record = try! JSONSerialization.jsonObject(with: Data(contentsOf: path)) as! [String: Any]
+record["attachment_id"] = args[args.firstIndex(of: "--attachment")! + 1]
+try! JSONSerialization.data(withJSONObject: record).write(to: path, options: .atomic)
 Thread.sleep(forTimeInterval: 120)
 SWIFT
 swiftc -suppress-warnings -o "$SLOW_APP" "$WORK/slowmain.swift"

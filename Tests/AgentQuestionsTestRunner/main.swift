@@ -526,6 +526,46 @@ func testStoreLifecycle() throws {
     }
 }
 
+func testExactQuestionAndButtonIdentity() throws {
+    let source = Question(id: "é", prompt: "Synthetic", choices: [QuestionChoice(id: "é", label: "é")],
+                          sourceRef: "é")
+    let input = makeInput([source])
+    let valid = SessionResult(schemaVersion: 1, sessionID: sessionID, status: .submitted,
+        items: [ResultItem(question: source, answerState: .answered, answerText: "é", choiceID: "é")])
+    try validateSessionResult(valid, against: input)
+    let decomposed = "e\u{301}"
+    for field in 0..<5 {
+        var changed = valid
+        switch field {
+        case 0: changed.items[0].question.id = decomposed
+        case 1: changed.items[0].question.sourceRef = decomposed
+        case 2: changed.items[0].question.choices?[0].id = decomposed
+        case 3: changed.items[0].choiceID = decomposed
+        default: changed.items[0].answerText = decomposed
+        }
+        Harness.check((try? validateSessionResult(changed, against: input)) == nil,
+                      "canonical equivalence must not change field \(field)")
+    }
+}
+
+func testStoredOptionalDefaults() throws {
+    let temp = makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: temp) }
+    let store = SessionStore(root: temp)
+    let source = Question(id: "q", prompt: "Synthetic", context: "", choices: [], sourceRef: " ", withdraw: false)
+    let input = makeInput([source])
+    Harness.check((try? validateSessionInput(input)) == nil, "new input rejects empty optional fields")
+    let path = temp.appendingPathComponent("previous.json")
+    _ = try store.createSession(input: input, inputPath: "synthetic", outputPath: path.path)
+    Harness.check(try store.loadInput(sessionID) == input, "old saved defaults survive reopening verbatim")
+    let result = SessionResult(schemaVersion: 1, sessionID: sessionID, status: .submitted,
+        items: [ResultItem(question: source, answerState: .answered, answerText: "Saved")])
+    try store.commitResult(result)
+    let record = try store.loadRecord(sessionID)
+    Harness.check(try store.exportResult(of: record, to: path) == result && store.outputReady(record),
+                  "an older source shape remains deliverable")
+}
+
 func testLegacySubmittedResultExport() throws {
     let temp = makeTempDirectory()
     defer { try? FileManager.default.removeItem(at: temp) }
@@ -539,10 +579,23 @@ func testLegacySubmittedResultExport() throws {
             ResultItem(question: input.questions[0], answerState: .answered, answerText: "Old answer"),
             ResultItem(question: input.questions[1], answerState: .unanswered, answerText: nil),
         ])
-    try store.commitResult(legacy)
+    Harness.check((try? store.commitResult(legacy)) == nil, "new commits reject submitted with open answers")
+    // Reproduce the on-disk format from before source and result digests.
+    var old = record
+    old.state = .complete
+    old.resultStatus = .submitted
+    try AtomicFile.writeJSON(legacy, to: store.resultURL(input.sessionID))
+    try store.updateRecord(old)
+    let modern = try store.loadRecord(input.sessionID)
+    let destination = URL(fileURLWithPath: record.outputPath)
+    Harness.check((try? store.exportResult(of: modern, to: destination)) == nil,
+                  "input-pinned sessions reject inconsistent status even before result digests")
+    old.inputDigest = nil
+    try store.updateRecord(old)
     let exported = try store.exportResult(
         of: try store.loadRecord(input.sessionID),
         to: URL(fileURLWithPath: record.outputPath))
+    Harness.check(store.outputReady(try store.loadRecord(input.sessionID)), "legacy delivery is recognized")
     Harness.check(exported == legacy,
                   "legacy completed results remain exportable without weakening new-result validation")
 }
@@ -826,6 +879,7 @@ func testResolveDeviceURLOrdering() {
 // MARK: - entry point
 
 let tests: [() throws -> Void] = [
+    testExactQuestionAndButtonIdentity, testStoredOptionalDefaults,
     testValidInputPasses,
     testRejectsUnsupportedSchemaVersion,
     testRejectsUnsupportedLocale,

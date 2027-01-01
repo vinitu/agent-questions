@@ -109,11 +109,23 @@ final class CaptureHealth: @unchecked Sendable {
     private let lock = NSLock()
     private var lastBuffer: TimeInterval?
     private var invalidFormat = false
+    private var deviceLost = false
+
+    // Observers run on the posting thread. The user can stop the run
+    // before the corresponding MainActor notification is processed.
+    func disconnect() { lock.withLock { deviceLost = true } }
 
     func rejectFormat() { lock.withLock { invalidFormat = true } }
 
+    var signalledFailure: SpeechFailure? {
+        lock.withLock {
+            if invalidFormat { return .unsupportedFormat }
+            return deviceLost ? .deviceUnavailable : nil
+        }
+    }
+
     func failure(stopping: Bool, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> SpeechFailure? {
-        if lock.withLock({ invalidFormat }) { return .unsupportedFormat }
+        if let signalledFailure { return signalledFailure }
         if stalled(now: now) { return .deviceUnavailable }
         // An immediate Enter can beat the first buffer. Beyond that short
         // grace period a zero-buffer take is a device failure, not silence.
@@ -208,6 +220,7 @@ final class MicCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
         // kept across rebinds.
         if audioOutput == nil || !outputConfigured {
             let output = AVCaptureAudioDataOutput()
+            output.audioSettings = [AVFormatIDKey: kAudioFormatLinearPCM, AVNumberOfChannelsKey: 1]
             guard session.canAddOutput(output) else { throw SpeechFailure.deviceUnavailable }
             output.setSampleBufferDelegate(self, queue: delegateQueue)
             session.addOutput(output)
@@ -237,6 +250,7 @@ final class MicCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
             }
             guard attached else { return }
             observers = CaptureObservers(session: session, device: device) {
+                run.health.disconnect()
                 onError(SpeechFailure.deviceUnavailable)
             }
             if !session.isRunning { session.startRunning() }
@@ -266,6 +280,18 @@ final class MicCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
         }
     }
 
+    /// Some interfaces still deliver native multichannel audio. The
+    /// stream-description-only initializer rejects more than two channels.
+    static func pcmFormat(_ description: AudioStreamBasicDescription) -> AVAudioFormat? {
+        var stream = description
+        guard stream.mFormatID == kAudioFormatLinearPCM, stream.mChannelsPerFrame > 0 else { return nil }
+        if stream.mChannelsPerFrame <= 2 { return AVAudioFormat(streamDescription: &stream) }
+        guard stream.mChannelsPerFrame <= 65535,
+              let layout = AVAudioChannelLayout(layoutTag: kAudioChannelLayoutTag_DiscreteInOrder | stream.mChannelsPerFrame)
+        else { return nil }
+        return AVAudioFormat(streamDescription: &stream, channelLayout: layout)
+    }
+
     func captureOutput(
         _ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
@@ -277,7 +303,7 @@ final class MicCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
             onError?(PCMFormatError(formatID: asbd.pointee.mFormatID))
             return
         }
-        guard let format = AVAudioFormat(streamDescription: asbd) else {
+        guard let format = Self.pcmFormat(asbd.pointee) else {
             onError?(PCMFormatError(formatID: asbd.pointee.mFormatID))
             return
         }
@@ -299,6 +325,28 @@ final class MicCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
 
 // MARK: - dictation pipeline
 
+/// Bound the number of unconsumed buffers even when Speech stalls.
+/// On any drop, abandon the streaming transcript and use the whole CAF.
+final class AnalyzerQueue: Sendable {
+    let stream: AsyncStream<AnalyzerInput>
+    private let source: AsyncStream<AnalyzerInput>.Continuation
+
+    init(capacity: Int = 128) {
+        (stream, source) = AsyncStream.makeStream(bufferingPolicy: .bufferingOldest(capacity))
+    }
+
+    func feed(_ buffer: AVAudioPCMBuffer) -> Bool {
+        // AnalyzerInput traps on non-Int16 samples. Treat an unexpected
+        // negotiated format like any other incomplete live stream.
+        if buffer.format.commonFormat == .pcmFormatInt16,
+           case .enqueued = source.yield(AnalyzerInput(buffer: buffer)) { return true }
+        source.finish()
+        return false
+    }
+
+    func finish() { source.finish() }
+}
+
 /// Analyzer + DictationTranscriber(longDictation) fed converted buffers, as
 /// validated in the prototype (see docs/prototype-evidence.md). All mutable
 /// state is set up before the capture starts; afterwards the pipeline only
@@ -306,7 +354,7 @@ final class MicCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, 
 final class DictationPipeline: @unchecked Sendable {
     private let module: DictationTranscriber
     private let analyzer: SpeechAnalyzer
-    private let inputSource: AsyncStream<AnalyzerInput>.Continuation
+    private let inputSource = AnalyzerQueue()
     private var resultsTask: Task<ResultSummary, Error>?
     /// Live transcript: the finals so far plus the newest non-final segment.
     private let volatileBox = VolatileBox()
@@ -335,12 +383,9 @@ final class DictationPipeline: @unchecked Sendable {
         bestFormat = best
         try await analyzer.prepareToAnalyze(in: best, withProgressReadyHandler: nil)
         try Task.checkCancellation()
-        let (stream, source) = AsyncStream<AnalyzerInput>.makeStream(
-            of: AnalyzerInput.self, bufferingPolicy: .unbounded)
-        inputSource = source
-        try await analyzer.start(inputSequence: stream)
+        try await analyzer.start(inputSequence: inputSource.stream)
         if Task.isCancelled {
-            source.finish()
+            inputSource.finish()
             await analyzer.cancelAndFinishNow()
             throw CancellationError()
         }
@@ -372,9 +417,7 @@ final class DictationPipeline: @unchecked Sendable {
         }
     }
 
-    func feed(_ buffer: AVAudioPCMBuffer) {
-        inputSource.yield(AnalyzerInput(buffer: buffer))
-    }
+    func feed(_ buffer: AVAudioPCMBuffer) -> Bool { inputSource.feed(buffer) }
 
     /// The live text: finals so far followed by the newest partial segment.
     func currentVolatile() -> String {
@@ -514,6 +557,7 @@ final class RecordingRun: @unchecked Sendable {
     private var sourceFormat: AVAudioFormat?
     private(set) var fileFailed = false
     private var wroteAudio = false
+    private var streamIncomplete = false
     private let writeBuffer: (AVAudioFile, AVAudioPCMBuffer) throws -> Void
     var onLevel: (@Sendable (Double) -> Void)?
 
@@ -583,8 +627,14 @@ final class RecordingRun: @unchecked Sendable {
 
     func finish() async -> Recognition {
         precondition(!active)
-        let primary = await pipeline?.finish(timeoutSeconds: 15)
-        let heard = !currentVolatile().isEmpty
+        let primary: DictationPipeline.ResultSummary?
+        if streamIncomplete {
+            pipeline?.cancel()
+            primary = nil
+        } else {
+            primary = await pipeline?.finish(timeoutSeconds: 15)
+        }
+        let heard = streamIncomplete || !currentVolatile().isEmpty
         var fallback: String?
         if Self.shouldRetry(primary, completeFile: wroteAudio && !fileFailed) {
             fallback = await FileFallback.transcribe(fileURL: audioURL)
@@ -592,13 +642,15 @@ final class RecordingRun: @unchecked Sendable {
         return Self.resolve(primary: primary, fallback: fallback, heardSpeech: heard, fileFailed: fileFailed)
     }
 
-    func handle(buffer: AVAudioPCMBuffer, format: AVAudioFormat) {
+    func handle(buffer input: AVAudioPCMBuffer, format source: AVAudioFormat) {
         guard active else { return }
-        guard buffer.format == format, sourceFormat == nil || sourceFormat == format else {
+        guard input.format == source, sourceFormat == nil || sourceFormat == source,
+              let buffer = AudioConverters.mono(input) else {
             health.rejectFormat()
             return
         }
-        sourceFormat = format
+        sourceFormat = source
+        let format = buffer.format
         health.received()
         let level = SpeechMeter.rms(of: buffer)
         let clamped = min(max(level * 4, 0), 1)
@@ -621,15 +673,20 @@ final class RecordingRun: @unchecked Sendable {
             }
         }
 
-        guard let pipeline, let analyzerFormat else { return }
+        guard !streamIncomplete, let pipeline, let analyzerFormat else { return }
         if converter == nil, format != analyzerFormat {
             converter = AVAudioConverter(from: format, to: analyzerFormat)
         }
         if format == analyzerFormat {
-            pipeline.feed(buffer)
+            streamIncomplete = !pipeline.feed(buffer)
         } else if let converter, let pieces = AudioConverters.convert(
             buffer: buffer, format: format, to: analyzerFormat, using: converter) {
-            for piece in pieces { pipeline.feed(piece) }
+            for piece in pieces {
+                if !pipeline.feed(piece) {
+                    streamIncomplete = true
+                    break
+                }
+            }
         } else {
             health.rejectFormat()
         }
@@ -649,7 +706,7 @@ package protocol SpeechCapturing: AnyObject {
     /// The live transcript of the current recording while the user speaks.
     var onLiveText: ((_ questionID: String, _ text: String) -> Void)? { get set }
     func refreshDevices()
-    func startRecording(questionID: String)
+    func startRecording(questionID: String, audioID: UUID)
     func requestStopForCurrentAttempt()
     func stopRecording()
     func cancelRecording()
@@ -733,31 +790,16 @@ final class SpeechCaptureController: ObservableObject, SpeechCapturing {
         selectedDeviceUID = resolved?.uid
     }
 
-    func select(deviceUID: String) {
-        guard !phase.isBusy else { return }
-        guard devices.contains(where: { $0.uid == deviceUID }) else { return }
-        selectedDeviceUID = deviceUID
-        let defaultUID = AVCaptureDevice.default(for: .audio)?.uniqueID
-        persistedDeviceUID = deviceUID == defaultUID ? nil : deviceUID
-        persistDeviceSelection()
-    }
-
-    private func persistDeviceSelection() {
-        guard var draft = try? store.loadDraft(sessionID) else { return }
-        draft.inputDeviceUID = persistedDeviceUID
-        try? store.saveDraft(draft)
-    }
-
     // MARK: recording lifecycle
 
     /// A new recording can start whenever nothing is running.
     var canRecord: Bool { !phase.isBusy && !launchingRecording && run == nil }
 
-    package func startRecording(questionID: String) {
+    package func startRecording(questionID: String, audioID: UUID) {
         guard canRecord else { return }
         recoveryAudioFile = nil
         launchingRecording = true
-        let attemptID = UUID()
+        let attemptID = audioID
         launchAttemptID = attemptID
         queuedStopForLaunch.clear()
         phase = .starting
@@ -823,7 +865,7 @@ final class SpeechCaptureController: ObservableObject, SpeechCapturing {
         let token = CaptureToken(questionID: questionID, recordingID: recorderID)
         let directory = store.sessionDirectory(sessionID).appendingPathComponent("audio")
         try? AtomicFile.ensureDirectory(directory)
-        let url = directory.appendingPathComponent("\(UUID().uuidString).caf")
+        let url = directory.appendingPathComponent("\(attemptID.uuidString).caf")
 
         let newRun = RecordingRun(token: token, audioURL: url)
         newRun.onLevel = { [weak self, weak newRun] level in
@@ -884,6 +926,12 @@ final class SpeechCaptureController: ObservableObject, SpeechCapturing {
             let outcome = await current.finish()
             guard self.run === current, !Task.isCancelled else { return }
             self.transcription = nil
+            // A notification can race the initial stop check. Do not apply
+            // the stall timer here: recognition itself can take seconds.
+            if let failure = current.health.signalledFailure {
+                self.finishFailedRun(current, reason: failure.message)
+                return
+            }
             self.run = nil
             self.recordingQuestionID = nil
             self.liveVolatile = ""
@@ -1049,6 +1097,41 @@ final class OnceBox: @unchecked Sendable {
 /// Buffer-by-buffer conversion into the analyzer format, mirroring the
 /// prototype's converter.
 enum AudioConverters {
+    /// Discrete microphone channels have no speaker positions. The system
+    /// downmixer can return silence for these layouts. Mix before both CAF
+    /// writing and recognition so either recognizer hears every input.
+    static func mono(_ input: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        let channels = Int(input.format.channelCount)
+        if channels == 1 { return input }
+        guard channels > 1, input.frameLength > 0,
+              let format = AVAudioFormat(standardFormatWithSampleRate: input.format.sampleRate, channels: 1),
+              let output = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: input.frameLength),
+              let samples = output.floatChannelData?[0] else { return nil }
+        output.frameLength = input.frameLength
+        let frames = Int(input.frameLength)
+        let stride = input.stride
+        samples.update(repeating: 0, count: frames)
+        func mix<T>(_ data: UnsafePointer<UnsafeMutablePointer<T>>, normalize: (T) -> Float) {
+            for channel in 0..<channels {
+                let base = input.format.isInterleaved ? data[0] + channel : data[channel]
+                for frame in 0..<frames {
+                    samples[frame] += normalize(base[frame * stride])
+                }
+            }
+        }
+        if let data = input.floatChannelData {
+            mix(data) { $0 }
+        } else if let data = input.int16ChannelData {
+            mix(data) { Float($0) / 32_768 }
+        } else if let data = input.int32ChannelData {
+            mix(data) { Float($0) / 2_147_483_648 }
+        } else {
+            return nil
+        }
+        for frame in 0..<frames { samples[frame] /= Float(channels) }
+        return output
+    }
+
     static func convert(
         buffer: AVAudioPCMBuffer, format source: AVAudioFormat,
         to target: AVAudioFormat, using converter: AVAudioConverter

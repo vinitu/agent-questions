@@ -154,6 +154,10 @@ if helper.is_file():
             require(run_helper("summarize", str(scratch / "batch")).returncode == 2,
                     "summarize requires the original session id")
             different = str(uuid.uuid4())
+            for first in (different, info["session_id"]):
+                repeated = run_helper("summarize", str(scratch / "batch"), "--session-id", first,
+                                      "--session-id", info["session_id"])
+                require(repeated.returncode == 2, "reject a repeated session id even when the last one matches")
             source = scratch / "batch/input.json"
             source.write_text(json.dumps(dict(made, session_id=different)))
             answers.write_text(json.dumps(dict(result, session_id=different)))
@@ -178,7 +182,9 @@ if helper.is_file():
 
             legacy = dict(result, status="submitted")
             answers.write_text(json.dumps(legacy), encoding="utf-8")
-            legacy_summary = summarize()
+            require(summarize().returncode == 3, "new submitted results cannot have unanswered items")
+            legacy_summary = run_helper("summarize", str(scratch / "batch"), "--session-id",
+                                        info["session_id"], "--legacy-submitted")
             require(legacy_summary.returncode == 0 and json.loads(legacy_summary.stdout)["status"] == "partial",
                     "legacy submitted batches with unanswered questions are reported as partial")
 

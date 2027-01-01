@@ -341,7 +341,8 @@ func launchApp(for sessionID: UUID) async throws {
     // A terminating instance can remain registered with LaunchServices
     // after its PID disappears. It cannot consume new launch arguments.
     configuration.createsNewApplicationInstance = true
-    configuration.arguments = ["--session", sessionID.uuidString]
+    let attachmentID = UUID()
+    configuration.arguments = ["--session", sessionID.uuidString, "--attachment", attachmentID.uuidString]
     if let storeDirectory = ProcessInfo.processInfo.environment["AGENT_QUESTIONS_STORE_DIR"] {
         var environment = ["AGENT_QUESTIONS_STORE_DIR": storeDirectory]
         if ProcessInfo.processInfo.environment["AGENT_QUESTIONS_DISABLE_AUTO_LISTEN"] == "1" {
@@ -364,13 +365,17 @@ func launchApp(for sessionID: UUID) async throws {
     let deadline = Date().addingTimeInterval(30)
     while Date() < deadline {
         if cancelRequested != 0 { return }
-        if store.appLock(sessionID).readyHolder() == application.processIdentifier {
-            return
-        }
-        if let record = try? store.loadRecord(sessionID), record.state == .complete {
+        // The per-launch receipt is written after readiness. A PID marker
+        // alone can be visible while the final store write is still pending.
+        if let record = try? store.loadRecord(sessionID),
+           record.state == .complete || record.attachmentID == attachmentID {
             return
         }
         if application.isTerminated {
+            // The interview may have opened and closed between the last
+            // readiness check and this termination observation.
+            if let final = try? store.loadRecord(sessionID),
+               final.state == .complete || final.attachmentID == attachmentID { return }
             throw SessionError.appNotInstalled(
                 "Agent Questions quit before attaching to session \(sessionID.uuidString)")
         }
@@ -655,6 +660,7 @@ func statusCommand(_ arguments: [String]) -> Never {
         "result_status": record.resultStatus?.rawValue,
         "output_path": record.outputPath,
         "output_ready": store.outputReady(record),
+        "legacy_submitted": record.allowsLegacySubmitted && record.resultStatus == .submitted,
         "holder_pid": pid == nil ? nil : Int(pid!),
     ]
     guard let data = try? JSONSerialization.data(

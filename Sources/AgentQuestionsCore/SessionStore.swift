@@ -244,7 +244,9 @@ public struct SessionStore: Sendable, Equatable {
         do {
             let input = try decodeDocument(SessionInput.self, from: Data(contentsOf: inputURL(id)))
             try checkIdentity(input.sessionID, input.schemaVersion, expected: id)
-            try validateSessionInput(input)
+            // Older releases persisted empty optional fields and false
+            // withdrawal flags. Preserve them verbatim for existing sessions.
+            try validateSessionInput(input, allowStoredDefaults: true)
             if let expected = try loadRecord(id).inputDigest, try inputDigest(input) != expected {
                 throw SessionError.storeError("Source questions changed")
             }
@@ -257,6 +259,12 @@ public struct SessionStore: Sendable, Equatable {
     public func loadDraft(_ id: UUID) throws -> SessionDraft {
         let url = draftURL(id)
         guard FileManager.default.fileExists(atPath: url.path) else {
+            if sessionExists(id) {
+                let record = try loadRecord(id)
+                guard record.state != .drafting && record.inputDigest == nil else {
+                    throw SessionError.storeError("The saved draft is missing. Restore it before reopening.")
+                }
+            }
             return SessionDraft(sessionID: id)
         }
         do {
@@ -272,7 +280,12 @@ public struct SessionStore: Sendable, Equatable {
         let url = resultURL(id)
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         do {
-            let result = try decodeDocument(SessionResult.self, from: Data(contentsOf: url))
+            let bytes = try Data(contentsOf: url)
+            if let expected = try loadRecord(id).resultDigest,
+               expected != Data(SHA256.hash(data: bytes)).base64EncodedString() {
+                throw SessionError.storeError("Committed answers changed")
+            }
+            let result = try decodeDocument(SessionResult.self, from: bytes)
             try checkIdentity(result.sessionID, result.schemaVersion, expected: id)
             return result
         } catch {
@@ -318,7 +331,7 @@ public struct SessionStore: Sendable, Equatable {
     /// validated the result against the session input; this persists it atomically
     /// and marks the record complete. The output destination is written by the
     /// waiting CLI, never here.
-    public func commitResult(_ result: SessionResult) throws {
+    public func commitResult(_ result: SessionResult, owner: SessionLock? = nil) throws {
         guard schemaAndIDMatch(result) else {
             throw SessionError.resultSessionMismatch(
                 resultID: result.sessionID.uuidString, inputID: result.sessionID.uuidString)
@@ -327,7 +340,14 @@ public struct SessionStore: Sendable, Equatable {
         guard record.state != .complete else {
             throw SessionError.notTheWriter(result.sessionID.uuidString)
         }
-        try AtomicFile.writeJSON(result, to: resultURL(result.sessionID))
+        try validateSessionResult(result, against: loadInput(result.sessionID))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let bytes = try encoder.encode(result)
+        record.resultDigest = Data(SHA256.hash(data: bytes)).base64EncodedString()
+        try owner?.checkOwnership()
+        try AtomicFile.write(bytes, to: resultURL(result.sessionID))
+        try owner?.checkOwnership()
         record.state = .complete
         record.resultStatus = result.status
         try updateRecord(record)
@@ -344,11 +364,11 @@ public struct SessionStore: Sendable, Equatable {
         guard record.state == .complete, let result = try? loadResult(record.sessionID),
               record.resultStatus == result.status,
               let input = try? loadInput(record.sessionID),
-              (try? validateSessionResult(result, against: input, allowLegacySubmittedUnanswered: true)) != nil,
+              (try? validateSessionResult(result, against: input, allowLegacySubmittedUnanswered: record.allowsLegacySubmitted)) != nil,
               let bytes = try? Data(contentsOf: URL(fileURLWithPath: record.outputPath)),
               let delivered = try? decodeDocument(SessionResult.self, from: bytes)
         else { return false }
-        return delivered == result
+        return (try? sameDocument(delivered, result)) == true
     }
 
     /// Copies the committed result to the destination the agent asked for,
@@ -369,7 +389,7 @@ public struct SessionStore: Sendable, Equatable {
         // contain unanswered items. Preserve export compatibility for those
         // already completed sessions; new commits remain strict.
         try validateSessionResult(
-            result, against: input, allowLegacySubmittedUnanswered: true)
+            result, against: input, allowLegacySubmittedUnanswered: record.allowsLegacySubmitted)
 
         guard !FileManager.default.fileExists(atPath: destination.path) else {
             throw SessionError.outputExists(destination.path)

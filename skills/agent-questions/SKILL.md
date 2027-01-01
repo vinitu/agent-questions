@@ -101,6 +101,8 @@ When `run` or `resume` exits `0`, or `status` confirms `output_ready`, read the 
 python3 "<skill folder>/scripts/vq_batch.py" summarize "$dir" --session-id "$session_id"
 ```
 
+Supply `--session-id` exactly once. For a previously completed interview, add `--legacy-submitted` only when `agent-questions status "$session_id"` reports both `legacy_submitted: true` and `output_ready: true`. This reads early releases that called an incomplete batch `submitted`. The summary reports it as `partial`. Never use this option to retry an ordinary validation failure.
+
 Pass the session ID saved from prepare. It checks that `schema_version` is `1`, that the `session_id` matches the one you started, that the items keep the input question ids and order, that `answer_text` is present exactly for answered items, and that `withdrawn` appears only on questions with `withdraw: true`. It prints the verified session ID, the status, the counts and one entry per question. A failure exits `3` and means you must not use the result.
 
 ## Step 5. Report and act

@@ -107,6 +107,7 @@ public enum ValidationError: Error, Equatable, Sendable, CustomStringConvertible
 
 /// Checks the decoded input against schema version 1 rules and limits.
 public func validateSessionInput(_ input: SessionInput, limits: InputLimits = .standard,
+                                 allowStoredDefaults: Bool = false,
                                  onQuestion: (Int) -> Void = { _ in }) throws {
     guard input.schemaVersion == exchangeSchemaVersion else {
         throw ValidationError.unsupportedSchemaVersion(input.schemaVersion)
@@ -158,7 +159,13 @@ public func validateSessionInput(_ input: SessionInput, limits: InputLimits = .s
                 field: "prompt", actualBytes: promptBytes, limitBytes: limits.maxPromptBytes)
         }
 
+        guard allowStoredDefaults || question.withdraw != false else {
+            throw ValidationError.invalidButton(questionID: question.id, reason: "omit withdraw instead of false")
+        }
         if let context = question.context {
+            guard allowStoredDefaults || !context.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw ValidationError.malformedJSON("Blank context")
+            }
             let contextBytes = context.utf8.count
             guard contextBytes <= limits.maxContextBytes else {
                 throw ValidationError.limitExceeded(
@@ -177,6 +184,9 @@ public func validateSessionInput(_ input: SessionInput, limits: InputLimits = .s
         }
 
         if let choices = question.choices {
+            guard allowStoredDefaults || !choices.isEmpty else {
+                throw ValidationError.invalidChoice(questionID: question.id, reason: "empty choices")
+            }
             guard choices.count <= limits.maxChoicesPerQuestion else {
                 throw ValidationError.tooManyChoices(
                     questionID: question.id,
@@ -215,6 +225,9 @@ public func validateSessionInput(_ input: SessionInput, limits: InputLimits = .s
         }
 
         if let sourceRef = question.sourceRef {
+            guard allowStoredDefaults || !sourceRef.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw ValidationError.malformedJSON("Blank source reference")
+            }
             let sourceRefBytes = sourceRef.utf8.count
             guard sourceRefBytes <= limits.maxSourceRefBytes else {
                 throw ValidationError.limitExceeded(
@@ -224,6 +237,14 @@ public func validateSessionInput(_ input: SessionInput, limits: InputLimits = .s
             }
         }
     }
+}
+
+/// Swift String equality folds canonically equivalent Unicode. Opaque
+/// references and reviewed text must retain their exact decoded bytes.
+func sameDocument<T: Encodable>(_ lhs: T, _ rhs: T) throws -> Bool {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+    return try encoder.encode(lhs) == encoder.encode(rhs)
 }
 
 /// Foundation accepts repeated keys. Check decoded names per object before
@@ -241,6 +262,11 @@ func decodeDocument<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
         switch byte {
         case 0:
             throw ValidationError.malformedJSON("Expected UTF-8")
+        case 44:
+            while i < bytes.count && [9, 10, 13, 32].contains(bytes[i]) { i += 1 }
+            if i < bytes.count && (bytes[i] == 125 || bytes[i] == 93) {
+                throw ValidationError.malformedJSON("Trailing comma")
+            }
         case 123: objects.append([])
         case 125: _ = objects.popLast()
         case 34:
@@ -254,6 +280,14 @@ func decodeDocument<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
             while i < bytes.count && [9, 10, 13, 32].contains(bytes[i]) { i += 1 }
             if i < bytes.count, bytes[i] == 58, !objects.isEmpty {
                 let key = try decoder.decode(String.self, from: Data(bytes[start..<end]))
+                if objects.count == 1 && key == "schema_version" {
+                    var j = i + 1
+                    while j < bytes.count && [9, 10, 13, 32].contains(bytes[j]) { j += 1 }
+                    while j < bytes.count && (48...57).contains(bytes[j]) { j += 1 }
+                    if j < bytes.count && [46, 69, 101].contains(bytes[j]) {
+                        throw ValidationError.malformedJSON("Expected integer schema version")
+                    }
+                }
                 guard objects[objects.count - 1].insert(key).inserted else {
                     throw ValidationError.malformedJSON("Duplicate object key")
                 }
@@ -320,7 +354,7 @@ public func validateSessionResult(
                 detail: "the result item for '\(question.id)' carries "
                     + "the question id '\(item.question.id)'")
         }
-        guard item.question == question else {
+        guard try sameDocument(item.question, question) else {
             throw SessionError.resultShapeMismatch(detail: "source question '\(question.id)' changed")
         }
         if item.answerState == .answered {
@@ -340,8 +374,8 @@ public func validateSessionResult(
         }
         if let choice = item.choiceID {
             guard item.answerState == .answered,
-                  let button = answerButtons(for: question).first(where: { $0.id == choice }),
-                  item.answerText == button.label
+                  let button = answerButtons(for: question).first(where: { $0.id.utf8.elementsEqual(choice.utf8) }),
+                  item.answerText?.utf8.elementsEqual(button.label.utf8) == true
             else {
                 throw SessionError.resultShapeMismatch(
                     detail: "the item '\(question.id)' names choice '\(choice)' that does not "
