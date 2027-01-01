@@ -1,8 +1,8 @@
-name: CI · Dev Push · Release
+name: CI · Main Push · Release
 
-# Repo-local: every push to dev becomes a tag and a GitHub Release, so the
+# Repo-local: every push to main becomes a tag and a GitHub Release, so the
 # agent skill and local tooling can pin to @vX.Y.Z. The bump comes from the
-# head branch of the most recent pull request merged into dev:
+# head branch of the most recent pull request merged into main:
 # major/ → major, feature/ or features/ → minor,
 # fix/ or fixes/ → patch, anything else → patch.
 #
@@ -15,8 +15,8 @@ name: CI · Dev Push · Release
 on:
   push:
     branches:
-      - dev
-  # Escape hatch: re-run the release chain for the current dev head after a
+      - main
+  # Escape hatch: re-run the release chain for the current main head after a
   # failed run. Dispatches from other branches do nothing (see the `if:` of
   # the check job below).
   workflow_dispatch:
@@ -24,16 +24,17 @@ on:
 permissions:
   contents: read
 
-# Never cancel a release half way, between the tag and the release:
-# queue the next push behind it instead.
+# Keep the same group as the existing dev workflow so releases do not run
+# concurrently while both branches can publish tags. Queue up to 100 runs.
 concurrency:
   group: ci-main-dev
   cancel-in-progress: false
+  queue: max
 
 jobs:
   check:
     name: Build & smoke check
-    if: ${{ github.ref == 'refs/heads/dev' }}
+    if: ${{ github.ref == 'refs/heads/main' }}
     runs-on: macos-26
     timeout-minutes: 30
     steps:
@@ -52,7 +53,7 @@ jobs:
       pull-requests: read
     uses: vinitu/github-workflows/.github/workflows/workflow-determine-version-bump.yml@v1.1.0
     with:
-      target-branch: dev
+      target-branch: main
       major-branch-prefixes: |
         major/
       minor-branch-prefixes: |

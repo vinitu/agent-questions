@@ -16,7 +16,7 @@ swift run agent-questions --help
 
 `make check` builds both products, runs the core, app state machine, AppKit keyboard and capture tests, validates the shared agent skill contract, exercises the CLI, runs a hermetic CLI integration suite (`scripts/integration-test.sh`: LaunchServices attachment, stale-app rejection, cancellation during attachment, stub-app round trips, timeout, cancel, second-writer and closed-draft recovery in a temporary store via `$AGENT_QUESTIONS_STORE_DIR`) and verifies the signature of `dist/Agent Questions.app`.
 
-The version comes from git, not from the sources: CI tags every merge into `dev` (`vX.Y.Z`), `make app` writes `git describe --tags` without the `v` into the app's `CFBundleShortVersionString`, and `agent-questions --version` prints the version of the app it would launch. `make version` shows the value a build would use.
+The version comes from git, not from the sources: CI checks each push to `main` and then creates a tag and release (`vX.Y.Z`), `make app` writes `git describe --tags` without the `v` into the app's `CFBundleShortVersionString`, and `agent-questions --version` prints the version of the app it would launch. `make version` shows the value a build would use. The existing `dev` branch has its own release workflow and shares the same tag sequence, so releasing from both branches can produce releases from different histories.
 
 On Macs whose toolchain is the Command Line Tools (no Xcode), the Makefile builds against the bundled `MacOSX26.sdk`: the macOS 27 SDK expresses the SwiftUI property wrappers as macros whose plugin ships with full Xcode only. A full Xcode toolchain ignores this override and uses its default SDK.
 

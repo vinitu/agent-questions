@@ -43,6 +43,7 @@ app: build
 	cp Resources/Info.plist "$(APP_BUNDLE)/Contents/Info.plist"
 	plutil -replace CFBundleShortVersionString -string "$(or $(VERSION),0.0.0-dev)" "$(APP_BUNDLE)/Contents/Info.plist"
 	cp Resources/AgentQuestions.sdef "$(APP_BUNDLE)/Contents/Resources/AgentQuestions.sdef"
+	cp Resources/AgentQuestions.icns "$(APP_BUNDLE)/Contents/Resources/AgentQuestions.icns"
 	codesign --force --sign - "$(APP_BUNDLE)"
 
 install: app

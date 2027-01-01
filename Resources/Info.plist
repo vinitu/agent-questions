@@ -6,6 +6,8 @@
 	<string>ru</string>
 	<key>CFBundleExecutable</key>
 	<string>AgentQuestions</string>
+	<key>CFBundleIconFile</key>
+	<string>AgentQuestions</string>
 	<key>CFBundleIdentifier</key>
 	<string>com.vinitu.agentquestions</string>
 	<key>CFBundleName</key>

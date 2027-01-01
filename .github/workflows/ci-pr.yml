@@ -1,13 +1,12 @@
 name: CI · PR Check · Merge
 
 # Repo-local: check every pull request targeting dev, then merge it. This
-# workflow never tags: ci-main.yml tags and releases on the push to dev that
-# the merge produces. Tagging here would tag the previous commit, because
-# `gh pr merge --auto` returns before GitHub has merged.
+# workflow never tags. Releases are created by ci-main.yml after pushes to main.
+# Tagging here would tag the previous commit, because `gh pr merge --auto`
+# returns before GitHub has merged.
 #
 # The merge uses the GHA_RELEASE_TOKEN secret (a personal access token). A
-# merge made with the built-in GITHUB_TOKEN starts no `on: push` workflow,
-# so ci-main.yml would never run.
+# merge made with the built-in GITHUB_TOKEN starts no `on: push` workflow.
 #
 # Checks are `make check`: it builds the CLI and the SwiftUI app, runs the
 # CLI smoke tests, and verifies the ad hoc signature of the app bundle.
